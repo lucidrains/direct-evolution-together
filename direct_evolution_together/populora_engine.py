@@ -8,6 +8,7 @@ Novelty Search) with browser-crowdsourced MuJoCo WASM simulations.
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 from dataclasses import dataclass, field
 import hashlib
 import io
@@ -852,6 +853,8 @@ class _GoalPopuloraRuntime:
     champ_backup: dict | None = None
     champ_parent_id: int = 0
     pending_brood_sigmas: dict[str, list[Tensor]] = field(default_factory=dict)
+    last_fitnesses: list[float] | None = None
+    last_descriptors: Tensor | None = None
 
     def __post_init__(self) -> None:
         if self.eps_schedule is None:
@@ -863,13 +866,34 @@ class _GoalPopuloraRuntime:
             )
 
 
+MAX_CACHED_POPULORA_RUNTIMES = 64
 _RUNTIME_LOCK = threading.Lock()
-_GOAL_RUNTIMES: dict[tuple[str, str], _GoalPopuloraRuntime] = {}
+_GOAL_RUNTIMES: OrderedDict[tuple[str, str, int], _GoalPopuloraRuntime] = OrderedDict()
 
 
-def reset_populora_goal_runtime(room: str, goal: str) -> None:
+def reset_populora_goal_runtime(room: str, goal: str, island_id: int | None = None) -> None:
     with _RUNTIME_LOCK:
-        _GOAL_RUNTIMES.pop((room, goal), None)
+        if island_id is None:
+            for k in [k for k in _GOAL_RUNTIMES if k[0] == room and k[1] == goal]:
+                _GOAL_RUNTIMES.pop(k, None)
+        else:
+            _GOAL_RUNTIMES.pop((room, goal, int(island_id)), None)
+
+
+def get_last_populora_eval_signals(
+    room: str,
+    goal: str,
+    island_id: int = 0,
+) -> tuple[list[float] | None, Tensor | None]:
+    """Return cached ``(fitnesses, descriptors)`` from the most recent PopuLoRA evolution on an island."""
+    with _RUNTIME_LOCK:
+        rt = _GOAL_RUNTIMES.get((room, goal, int(island_id)))
+        if rt is None:
+            return None, None
+        return (
+            list(rt.last_fitnesses) if rt.last_fitnesses is not None else None,
+            rt.last_descriptors,
+        )
 
 
 def _restore_pending_brood_sigmas_(
@@ -896,23 +920,28 @@ def _restore_pending_brood_sigmas_(
 def _get_goal_runtime(
     room: str,
     goal: str,
+    island_id: int = 0,
     *,
     eps_min: float = 0.005,
     eps_max: float = 0.015,
     eps_period: int = 35,
     eps_decay: float = 0.82,
 ) -> _GoalPopuloraRuntime:
-    key = (room, goal)
+    key = (room, goal, int(island_id))
     with _RUNTIME_LOCK:
         rt = _GOAL_RUNTIMES.get(key)
-        if rt is None:
-            rt = _GoalPopuloraRuntime(
-                eps_min=eps_min,
-                eps_max=eps_max,
-                eps_period=eps_period,
-                eps_decay=eps_decay,
-            )
-            _GOAL_RUNTIMES[key] = rt
+        if rt is not None:
+            _GOAL_RUNTIMES.move_to_end(key)
+            return rt
+        while len(_GOAL_RUNTIMES) >= MAX_CACHED_POPULORA_RUNTIMES:
+            _GOAL_RUNTIMES.popitem(last=False)
+        rt = _GoalPopuloraRuntime(
+            eps_min=eps_min,
+            eps_max=eps_max,
+            eps_period=eps_period,
+            eps_decay=eps_decay,
+        )
+        _GOAL_RUNTIMES[key] = rt
         return rt
 
 
@@ -1010,6 +1039,7 @@ def evolve_populora_population(
     genome_dicts: Iterable[dict],
     scores: list[int],
     up_counts: list[int],
+    island_id: int = 0,
     eval_by_hash: dict[str, dict] | None = None,
     mut_sigma: float = 0.30,
     pop_size: int = 8,
@@ -1077,7 +1107,7 @@ def evolve_populora_population(
         up_counts = (list(up_counts) + [0] * target_pop)[:target_pop]
         cur_n = target_pop
 
-    rt = _get_goal_runtime(room, goal)
+    rt = _get_goal_runtime(room, goal, island_id=island_id)
     pop, base_hash, base_seed = _load_genomes_into_population(
         genomes, policy_spec, cached_pop=rt.pop, cached_base_hash=rt.pop_base_hash
     )
@@ -1169,6 +1199,9 @@ def evolve_populora_population(
             descriptors = sketches
     else:
         descriptors = None
+
+    rt.last_fitnesses = [float(x) for x in fits.detach().cpu().tolist()]
+    rt.last_descriptors = descriptors.detach().cpu().float() if descriptors is not None else None
 
     if large_pop_mode:
         _canonicalize_lora_gauge_(pop)
@@ -1338,6 +1371,7 @@ def evolve_populora_broods(
     genome_dicts: Iterable[dict],
     scores: list[int],
     up_counts: list[int],
+    island_id: int = 0,
     eval_by_hash: dict[str, dict] | None = None,
     mut_sigma: float = 0.30,
     pop_size: int = 8,
@@ -1374,7 +1408,7 @@ def evolve_populora_broods(
         scores = (list(scores) + [0] * target_pop)[:target_pop]
         up_counts = (list(up_counts) + [0] * target_pop)[:target_pop]
 
-    rt = _get_goal_runtime(room, goal)
+    rt = _get_goal_runtime(room, goal, island_id=island_id)
     pre_pop, base_hash, base_seed = _load_genomes_into_population(
         genomes, policy_spec, cached_pop=rt.pop, cached_base_hash=rt.pop_base_hash
     )
@@ -1395,6 +1429,7 @@ def evolve_populora_broods(
         genome_dicts=genomes,
         scores=scores,
         up_counts=up_counts,
+        island_id=island_id,
         eval_by_hash=eval_by_hash,
         mut_sigma=mut_sigma,
         pop_size=target_pop,

@@ -497,7 +497,303 @@
       .legend-dot.crossover { background: #38bdf8; }
       .legend-dot.mutation { background: #34d399; }
       .legend-dot.seed { background: var(--seed); }
+      .legend-dot.migrant { background: #c084fc; }
       .legend-dot.random { background: #71717a; }
+      .op-chip.op-migrant {
+        background: rgba(192, 132, 252, 0.16);
+        color: #d8b4fe;
+        border-color: rgba(192, 132, 252, 0.38);
+      }
+      .header-island-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.42rem;
+        padding: 0.24rem 0.62rem;
+        border-radius: 999px;
+        border: 1px solid hsla(var(--island-hue, 195), 72%, 62%, 0.48);
+        background: hsla(var(--island-hue, 195), 68%, 52%, 0.14);
+        color: var(--fg);
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        font-weight: 600;
+        cursor: pointer;
+        transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+        white-space: nowrap;
+      }
+      .header-island-pill[hidden] { display: none; }
+      .header-island-pill:hover {
+        border-color: hsla(var(--island-hue, 195), 82%, 68%, 0.85);
+        background: hsla(var(--island-hue, 195), 72%, 52%, 0.24);
+      }
+      .island-swatch {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: hsl(var(--island-hue, 195), 78%, 62%);
+        box-shadow: 0 0 8px hsla(var(--island-hue, 195), 78%, 62%, 0.7);
+        flex-shrink: 0;
+      }
+      .archipelago-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.55rem 0.75rem;
+        padding: 0.55rem 0.75rem;
+        border-radius: 10px;
+        border: 1px solid hsla(var(--island-hue, 195), 70%, 58%, 0.38);
+        background: linear-gradient(
+          90deg,
+          hsla(var(--island-hue, 195), 65%, 45%, 0.13) 0%,
+          rgba(24, 24, 29, 0.72) 55%
+        );
+        font-size: 0.74rem;
+      }
+      .archipelago-bar[hidden] { display: none; }
+      .arch-identity {
+        display: inline-flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 0.45rem;
+        min-width: 0;
+      }
+      .arch-you-label {
+        font-family: var(--mono);
+        font-weight: 700;
+        color: var(--fg);
+        font-size: 0.79rem;
+        letter-spacing: -0.01em;
+      }
+      .arch-meta-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.26rem;
+        padding: 0.14rem 0.45rem;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        background: rgba(255, 255, 255, 0.04);
+        font-family: var(--mono);
+        font-size: 0.67rem;
+        color: var(--muted);
+        white-space: nowrap;
+      }
+      .arch-meta-pill.is-inbox {
+        border-color: rgba(192, 132, 252, 0.45);
+        background: rgba(192, 132, 252, 0.16);
+        color: #e9d5ff;
+      }
+      .arch-meta-pill.is-loading {
+        border-color: rgba(56, 189, 248, 0.45);
+        background: rgba(56, 189, 248, 0.14);
+        color: #bae6fd;
+      }
+      .arch-flow {
+        display: inline-flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 0.3rem;
+        font-family: var(--mono);
+        font-size: 0.69rem;
+      }
+      .arch-neighbor-btn {
+        padding: 0.14rem 0.42rem;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.13);
+        background: rgba(255, 255, 255, 0.04);
+        color: var(--fg);
+        font-family: var(--mono);
+        font-size: 0.68rem;
+        cursor: pointer;
+      }
+      .arch-neighbor-btn:hover {
+        border-color: rgba(192, 132, 252, 0.6);
+        background: rgba(192, 132, 252, 0.15);
+      }
+      .arch-neighbor-btn.is-current {
+        border-color: hsla(var(--island-hue, 195), 78%, 62%, 0.78);
+        background: hsla(var(--island-hue, 195), 72%, 52%, 0.24);
+        color: #fff;
+        font-weight: 700;
+      }
+      .arch-controls {
+        display: inline-flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 0.32rem;
+        margin-left: auto;
+      }
+      .arch-btn {
+        padding: 0.2rem 0.5rem;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: rgba(255, 255, 255, 0.04);
+        color: var(--fg);
+        font-size: 0.7rem;
+        font-family: var(--mono);
+        cursor: pointer;
+      }
+      .arch-btn:hover {
+        border-color: rgba(255, 255, 255, 0.28);
+        background: rgba(255, 255, 255, 0.09);
+      }
+      .arch-btn.is-primary {
+        border-color: hsla(var(--island-hue, 195), 75%, 60%, 0.55);
+        background: hsla(var(--island-hue, 195), 68%, 50%, 0.18);
+      }
+      .arch-jump-form {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.22rem;
+      }
+      .arch-jump-input {
+        width: 56px;
+        padding: 0.18rem 0.35rem;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: rgba(9, 9, 12, 0.75);
+        color: var(--fg);
+        font-family: var(--mono);
+        font-size: 0.7rem;
+      }
+      .arch-quick-strip {
+        width: 100%;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.26rem;
+        padding-top: 0.28rem;
+        border-top: 1px solid rgba(255, 255, 255, 0.06);
+      }
+      .arch-quick-strip[hidden] { display: none; }
+      .migrant-origin-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.22rem;
+        padding: 0.08rem 0.36rem;
+        border-radius: 999px;
+        border: 1px solid rgba(192, 132, 252, 0.45);
+        background: rgba(192, 132, 252, 0.15);
+        color: #e9d5ff;
+        font-family: var(--mono);
+        font-size: 0.62rem;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .migrant-origin-badge:hover {
+        background: rgba(192, 132, 252, 0.28);
+      }
+      .island-modal {
+        width: min(860px, calc(100vw - 2rem));
+        max-height: calc(100vh - 3rem);
+        display: flex;
+        flex-direction: column;
+        gap: 0.75rem;
+      }
+      .island-modal-summary {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        color: var(--muted);
+      }
+      .island-modal-tools {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+      }
+      .island-map-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+        gap: 0.5rem;
+        overflow-y: auto;
+        max-height: 52vh;
+        padding: 0.15rem;
+      }
+      .island-tile {
+        display: flex;
+        flex-direction: column;
+        gap: 0.28rem;
+        padding: 0.5rem 0.58rem;
+        border-radius: 9px;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        background: rgba(18, 18, 23, 0.85);
+        color: var(--fg);
+        text-align: left;
+        cursor: pointer;
+        font-family: var(--mono);
+        font-size: 0.68rem;
+        transition: border-color 0.14s ease, transform 0.1s ease, background 0.14s ease;
+      }
+      .island-tile:hover {
+        border-color: hsla(var(--island-hue, 195), 80%, 64%, 0.75);
+        background: rgba(30, 32, 42, 0.92);
+        transform: translateY(-1px);
+      }
+      .island-tile.is-you {
+        border-color: hsla(var(--island-hue, 195), 86%, 64%, 0.95);
+        background: hsla(var(--island-hue, 195), 72%, 44%, 0.22);
+        box-shadow: 0 0 0 1px hsla(var(--island-hue, 195), 82%, 62%, 0.35);
+      }
+      .island-tile.is-cold { opacity: 0.74; }
+      .island-tile-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.3rem;
+        font-weight: 700;
+      }
+      .island-you-tag {
+        padding: 0.06rem 0.34rem;
+        border-radius: 999px;
+        background: hsl(var(--island-hue, 195), 80%, 55%);
+        color: #09090b;
+        font-size: 0.58rem;
+        font-weight: 800;
+        letter-spacing: 0.04em;
+      }
+      .island-tile-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.3rem;
+        color: var(--muted);
+        font-size: 0.64rem;
+      }
+      .island-modal-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        font-family: var(--mono);
+        font-size: 0.71rem;
+        color: var(--muted);
+      }
+      .island-toast {
+        position: fixed;
+        right: 1rem;
+        bottom: 1rem;
+        z-index: 900;
+        padding: 0.52rem 0.8rem;
+        border-radius: 9px;
+        border: 1px solid rgba(192, 132, 252, 0.55);
+        background: rgba(16, 16, 22, 0.94);
+        color: #f4f4f5;
+        font-family: var(--mono);
+        font-size: 0.73rem;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+        pointer-events: none;
+      }
+      .island-toast[hidden] { display: none; }
+      .island-config-cap {
+        font-family: var(--mono);
+        font-size: 0.69rem;
+        color: #a5b4fc;
+      }
       .round-banner {
         display: flex;
         flex-direction: column;
@@ -3047,6 +3343,10 @@
         </div>
       </div>
       <div class="header-right">
+        <button id="header-island-pill" type="button" class="header-island-pill" hidden title="Your current island in this room — click to switch islands">
+          <span class="island-swatch" aria-hidden="true"></span>
+          <span id="header-island-text">Island #0</span>
+        </button>
         {% if is_private %}
           <div class="header-actions">
             <button id="share-link-btn" type="button" class="share-btn" title="Copy private invite link">Share link</button>
@@ -3181,6 +3481,89 @@
                   </label>
                 </div>
               </div>
+              <details class="room-ga-details" id="empty-island-details">
+                <summary>
+                  <span>Islands &amp; Migration <span class="room-field-hint">parameter-less diversity</span></span>
+                  <span id="empty-island-capacity" class="island-config-cap">1 island (standard)</span>
+                </summary>
+                <div class="room-ga-grid">
+                  <label class="ga-param-card" title="Number of semi-isolated islands (1 = standard, 2–1024 = sharded archipelago)">
+                    <span class="ga-param-top"><span>Islands</span><span class="ga-param-range">1–1024</span></span>
+                    <input id="empty-num-islands" class="pop-input" type="number" min="1" max="1024" step="1" value="{{ initial_island_config.num_islands|default:1 }}" />
+                  </label>
+                  <label class="ga-param-card" title="Generations between periodic migrations per island (0 = isolated)">
+                    <span class="ga-param-top"><span>Migrate every</span><span class="ga-param-range">gens</span></span>
+                    <input id="empty-mig-interval" class="pop-input" type="number" min="0" max="1000" step="1" value="{{ initial_island_config.migration_interval|default:5 }}" />
+                  </label>
+                  <label class="ga-param-card" title="Number of migrant individuals sent each migration event">
+                    <span class="ga-param-top"><span>Migrants / event</span><span class="ga-param-range">0–256</span></span>
+                    <input id="empty-mig-count" class="pop-input" type="number" min="0" max="256" step="1" value="{{ initial_island_config.migration_count|default:2 }}" />
+                  </label>
+                  <label class="ga-param-card" title="How emigrants are chosen on the source island">
+                    <span class="ga-param-top"><span>Migrant selection</span></span>
+                    <select id="empty-mig-select" class="task-select">
+                      <option value="elites">Elites (top fitness)</option>
+                      <option value="fuss">FUSS (fitness-uniform)</option>
+                      <option value="tournament">Tournament</option>
+                      <option value="diverse">Diverse (farthest-point)</option>
+                      <option value="random">Random</option>
+                    </select>
+                  </label>
+                  <label class="ga-param-card" title="How immigrants enter the destination island">
+                    <span class="ga-param-top"><span>Migrant integration</span></span>
+                    <select id="empty-mig-replace" class="task-select">
+                      <option value="replace_worst">Replace worst non-elites</option>
+                      <option value="swap_non_elite">Swap FUSS non-elites</option>
+                      <option value="crossover_inject">Crossover hybrid inject</option>
+                      <option value="replace_random">Replace random non-elites</option>
+                    </select>
+                  </label>
+                  <label class="ga-param-card" title="Directed graph topology for migration between islands">
+                    <span class="ga-param-top"><span>Migration topology</span></span>
+                    <select id="empty-mig-topo" class="task-select">
+                      <option value="ring_cw">Ring (clockwise)</option>
+                      <option value="ring_ccw">Ring (counter-clockwise)</option>
+                      <option value="ring_bidirectional">Ring (bidirectional)</option>
+                      <option value="torus_2d">2D Torus Grid</option>
+                      <option value="hypercube">Hypercube (O(log K))</option>
+                      <option value="star_hub">Star Hub (0 &harr; spokes)</option>
+                      <option value="star_out">Star Out (0 &rarr; spokes)</option>
+                      <option value="star_in">Star In (spokes &rarr; 0)</option>
+                      <option value="chain">Chain (0 &rarr; K-1)</option>
+                      <option value="chain_reverse">Chain Reverse (K-1 &rarr; 0)</option>
+                      <option value="random">Random Derangement</option>
+                      <option value="all_to_all">All-to-All (bounded)</option>
+                      <option value="custom">Custom Directed Edges</option>
+                    </select>
+                  </label>
+                  <label class="ga-param-card" title="Flip or symmetrize directed migration edges">
+                    <span class="ga-param-top"><span>Migration direction</span></span>
+                    <select id="empty-mig-dir" class="task-select">
+                      <option value="forward">Forward</option>
+                      <option value="reverse">Reverse</option>
+                      <option value="bidirectional">Bidirectional</option>
+                    </select>
+                  </label>
+                  <label class="ga-param-card" title="How connecting researchers are sharded across islands">
+                    <span class="ga-param-top"><span>Researcher sharding</span></span>
+                    <select id="empty-shard-strategy" class="task-select">
+                      <option value="least_loaded">Least loaded (spread)</option>
+                      <option value="pack_to_cap">Pack to team cap</option>
+                      <option value="lagging_first">Lagging islands first</option>
+                      <option value="round_robin">Round robin</option>
+                      <option value="consistent_hash">Consistent hash (sticky)</option>
+                    </select>
+                  </label>
+                  <label class="ga-param-card" title="Target researchers per island (used by pack_to_cap)">
+                    <span class="ga-param-top"><span>Team cap / island</span><span class="ga-param-range">1–64</span></span>
+                    <input id="empty-team-cap" class="pop-input" type="number" min="1" max="64" step="1" value="{{ initial_island_config.target_researchers_per_island|default:1 }}" />
+                  </label>
+                  <label class="ga-param-card" id="empty-mig-edges-wrap" hidden style="grid-column: 1 / -1;" title="Directed edges e.g. 0->1, 1->2, 2->0">
+                    <span class="ga-param-top"><span>Custom directed edges</span><span class="ga-param-range">e.g. 0-&gt;1, 1-&gt;2, 2-&gt;0</span></span>
+                    <input id="empty-mig-edges" type="text" placeholder="0->1, 1->2, 2->0" />
+                  </label>
+                </div>
+              </details>
             </form>
           </div>
 
@@ -3194,6 +3577,31 @@
                   <span class="skel-bar" style="--skel-w: min(340px, 48vw); --skel-h: 9px;" aria-hidden="true"></span>
                 </span>
               </div>
+            </div>
+
+            <div id="archipelago-bar" class="archipelago-bar" hidden aria-label="Current island and switcher">
+              <div class="arch-identity">
+                <span class="island-swatch" aria-hidden="true"></span>
+                <span id="arch-you-label" class="arch-you-label">You are on Island #0 of 1</span>
+                <span id="arch-reason-pill" class="arch-meta-pill" hidden></span>
+                <span id="arch-occ-pill" class="arch-meta-pill" title="Researchers on this island vs across the archipelago">1 here</span>
+                <span id="arch-mig-pill" class="arch-meta-pill" title="Migration schedule and policy"></span>
+                <span id="arch-inbox-pill" class="arch-meta-pill is-inbox" hidden title="Queued migrants arriving on next generation"></span>
+                <span id="arch-loading-pill" class="arch-meta-pill is-loading" hidden>Loading island...</span>
+              </div>
+              <div id="arch-flow" class="arch-flow" aria-label="Migration neighbors"></div>
+              <div class="arch-controls">
+                <button id="arch-prev-btn" type="button" class="arch-btn" title="Switch to previous island ([)">&lsaquo; Prev</button>
+                <button id="arch-next-btn" type="button" class="arch-btn" title="Switch to next island (])">Next &rsaquo;</button>
+                <form id="arch-jump-form" class="arch-jump-form">
+                  <input id="arch-jump-input" class="arch-jump-input" type="number" min="0" max="1023" placeholder="#id" aria-label="Jump to island number" />
+                  <button type="submit" class="arch-btn" title="Switch to entered island ID">Go</button>
+                </form>
+                <button id="arch-rebalance-btn" type="button" class="arch-btn" title="Auto-hop to an optimal island via shard strategy">Auto-hop</button>
+                <button id="arch-copy-link-btn" type="button" class="arch-btn" title="Copy direct link to this island">Link</button>
+                <button id="arch-map-btn" type="button" class="arch-btn is-primary" title="Browse and switch between all islands in this room">Switch island</button>
+              </div>
+              <div id="arch-quick-strip" class="arch-quick-strip" hidden></div>
             </div>
 
             <div class="round-banner">
@@ -3421,6 +3829,7 @@
               <span class="legend-item"><span class="legend-dot crossover"></span>Crossover (X)</span>
               <span class="legend-item"><span class="legend-dot mutation"></span>Mutation (M)</span>
               <span class="legend-item"><span class="legend-dot seed"></span>Seed (S)</span>
+              <span class="legend-item"><span class="legend-dot migrant"></span>Migrant (G)</span>
               <span class="legend-item"><span class="legend-dot random"></span>Random (R)</span>
             </div>
             <div class="filter-tabs" role="tablist" aria-label="Lineage tree filter">
@@ -3656,6 +4065,90 @@
           </div>
         </details>
 
+        <details class="room-ga-details" id="new-room-island-details">
+          <summary>
+            <span>Islands &amp; Migration <span class="room-field-hint">sharded archipelago</span></span>
+            <span id="new-room-island-capacity" class="island-config-cap">1 island (standard)</span>
+          </summary>
+          <div class="room-ga-grid">
+            <label class="ga-param-card" title="Number of semi-isolated islands (1 = standard, 2–1024 = sharded archipelago, e.g. 250)">
+              <span class="ga-param-top"><span>Islands</span><span class="ga-param-range">1–1024</span></span>
+              <input id="new-room-num-islands" class="pop-input" type="number" min="1" max="1024" step="1" value="{{ initial_island_config.num_islands|default:1 }}" />
+            </label>
+            <label class="ga-param-card" title="Generations between periodic migrations per island (0 = isolated)">
+              <span class="ga-param-top"><span>Migrate every</span><span class="ga-param-range">gens</span></span>
+              <input id="new-room-mig-interval" class="pop-input" type="number" min="0" max="1000" step="1" value="{{ initial_island_config.migration_interval|default:5 }}" />
+            </label>
+            <label class="ga-param-card" title="Number of migrant individuals sent per migration event">
+              <span class="ga-param-top"><span>Migrants / event</span><span class="ga-param-range">0–256</span></span>
+              <input id="new-room-mig-count" class="pop-input" type="number" min="0" max="256" step="1" value="{{ initial_island_config.migration_count|default:2 }}" />
+            </label>
+            <label class="ga-param-card" title="How emigrants are chosen on the source island">
+              <span class="ga-param-top"><span>Migrant selection</span></span>
+              <select id="new-room-mig-select" class="task-select">
+                <option value="elites">Elites (top fitness)</option>
+                <option value="fuss">FUSS (fitness-uniform)</option>
+                <option value="tournament">Tournament</option>
+                <option value="diverse">Diverse (farthest-point)</option>
+                <option value="random">Random</option>
+              </select>
+            </label>
+            <label class="ga-param-card" title="How immigrants enter the destination island">
+              <span class="ga-param-top"><span>Migrant integration</span></span>
+              <select id="new-room-mig-replace" class="task-select">
+                <option value="replace_worst">Replace worst non-elites</option>
+                <option value="swap_non_elite">Swap FUSS non-elites</option>
+                <option value="crossover_inject">Crossover hybrid inject</option>
+                <option value="replace_random">Replace random non-elites</option>
+              </select>
+            </label>
+            <label class="ga-param-card" title="Directed graph topology for migration between islands">
+              <span class="ga-param-top"><span>Migration topology</span></span>
+              <select id="new-room-mig-topo" class="task-select">
+                <option value="ring_cw">Ring (clockwise)</option>
+                <option value="ring_ccw">Ring (counter-clockwise)</option>
+                <option value="ring_bidirectional">Ring (bidirectional)</option>
+                <option value="torus_2d">2D Torus Grid</option>
+                <option value="hypercube">Hypercube (O(log K))</option>
+                <option value="star_hub">Star Hub (0 &harr; spokes)</option>
+                <option value="star_out">Star Out (0 &rarr; spokes)</option>
+                <option value="star_in">Star In (spokes &rarr; 0)</option>
+                <option value="chain">Chain (0 &rarr; K-1)</option>
+                <option value="chain_reverse">Chain Reverse (K-1 &rarr; 0)</option>
+                <option value="random">Random Derangement</option>
+                <option value="all_to_all">All-to-All (bounded)</option>
+                <option value="custom">Custom Directed Edges</option>
+              </select>
+            </label>
+            <label class="ga-param-card" title="Flip or symmetrize directed migration edges">
+              <span class="ga-param-top"><span>Migration direction</span></span>
+              <select id="new-room-mig-dir" class="task-select">
+                <option value="forward">Forward</option>
+                <option value="reverse">Reverse</option>
+                <option value="bidirectional">Bidirectional</option>
+              </select>
+            </label>
+            <label class="ga-param-card" title="How connecting researchers are sharded across islands">
+              <span class="ga-param-top"><span>Researcher sharding</span></span>
+              <select id="new-room-shard-strategy" class="task-select">
+                <option value="least_loaded">Least loaded (spread)</option>
+                <option value="pack_to_cap">Pack to team cap</option>
+                <option value="lagging_first">Lagging islands first</option>
+                <option value="round_robin">Round robin</option>
+                <option value="consistent_hash">Consistent hash (sticky)</option>
+              </select>
+            </label>
+            <label class="ga-param-card" title="Target researchers per island (used by pack_to_cap)">
+              <span class="ga-param-top"><span>Team cap / island</span><span class="ga-param-range">1–64</span></span>
+              <input id="new-room-team-cap" class="pop-input" type="number" min="1" max="64" step="1" value="{{ initial_island_config.target_researchers_per_island|default:1 }}" />
+            </label>
+            <label class="ga-param-card" id="new-room-mig-edges-wrap" hidden style="grid-column: 1 / -1;" title="Directed edges e.g. 0->1, 1->2, 2->0">
+              <span class="ga-param-top"><span>Custom directed edges</span><span class="ga-param-range">e.g. 0-&gt;1, 1-&gt;2, 2-&gt;0</span></span>
+              <input id="new-room-mig-edges" type="text" placeholder="0->1, 1->2, 2->0" />
+            </label>
+          </div>
+        </details>
+
         <div id="worker-created-panel" class="worker-banner" hidden style="flex-direction:column;align-items:stretch;">
           <div class="worker-banner-title">Room Ready · Save Your Worker Token (shown once)</div>
           <div class="worker-banner-code" id="worker-created-cmd"></div>
@@ -3671,6 +4164,39 @@
         </div>
       </form>
     </div>
+
+    <div id="islands-modal" class="room-modal-overlay" hidden>
+      <div class="room-modal island-modal" role="dialog" aria-modal="true" aria-labelledby="islands-modal-title">
+        <div class="room-modal-head">
+          <h3 id="islands-modal-title">Switch Island</h3>
+          <button id="islands-modal-close" type="button" class="room-modal-close" aria-label="Close">&times;</button>
+        </div>
+        <div id="islands-modal-summary" class="island-modal-summary"></div>
+        <div class="island-modal-tools">
+          <div class="filter-tabs" role="tablist" aria-label="Filter room islands">
+            <button type="button" class="filter-tab active" data-island-filter="all">All</button>
+            <button type="button" class="filter-tab" data-island-filter="occupied">Occupied</button>
+            <button type="button" class="filter-tab" data-island-filter="hot">Hot (RAM)</button>
+            <button type="button" class="filter-tab" data-island-filter="active">Active</button>
+            <button type="button" class="filter-tab" data-island-filter="cold">Cold</button>
+          </div>
+          <form id="islands-modal-jump" class="arch-jump-form">
+            <input id="islands-modal-jump-input" class="arch-jump-input" type="number" min="0" max="1023" placeholder="Island #" aria-label="Switch directly to island ID" />
+            <button type="submit" class="arch-btn is-primary">Switch</button>
+            <button id="islands-modal-rebalance-btn" type="button" class="arch-btn">Auto-hop</button>
+          </form>
+        </div>
+        <div id="islands-map-grid" class="island-map-grid"></div>
+        <div class="island-modal-foot">
+          <span id="islands-page-info">Showing 0–0</span>
+          <div style="display:inline-flex;gap:0.35rem;">
+            <button id="islands-page-prev" type="button" class="arch-btn">&lsaquo; Prev page</button>
+            <button id="islands-page-next" type="button" class="arch-btn">Next page &rsaquo;</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div id="island-toast" class="island-toast" hidden role="status" aria-live="polite"></div>
 
     {{ base_path|default:""|json_script:"det-base-path" }}
     {{ ws_via_proxy|default:False|json_script:"det-ws-via-proxy" }}
@@ -3690,6 +4216,9 @@
     {{ initial_elite_frac|default:"0.20"|json_script:"det-initial-elite" }}
     {{ initial_crossover_rate|default:"0.75"|json_script:"det-initial-crossover" }}
     {{ initial_brood_size|default:1|json_script:"det-initial-brood" }}
+    {{ initial_island|default:""|json_script:"det-initial-island" }}
+    {{ initial_island_config|json_script:"det-initial-island-config" }}
+    {{ island_options|json_script:"det-island-options" }}
     {{ task_specs|json_script:"det-task-specs" }}
     {{ crowd_config|json_script:"det-crowd-config" }}
     {{ mujoco_wasm_url|default:""|json_script:"det-mujoco-wasm-url" }}
@@ -4159,6 +4688,41 @@
       const initialEliteFrac = Math.max(0.0, Math.min(0.5, Number(JSON.parse(document.getElementById("det-initial-elite").textContent)) ?? 0.20));
       const initialCrossoverRate = Math.max(0.0, Math.min(1.0, Number(JSON.parse(document.getElementById("det-initial-crossover").textContent)) ?? 0.75));
       const initialBroodSize = Math.max(1, Math.min(8, Number(JSON.parse(document.getElementById("det-initial-brood").textContent)) || 1));
+      const initialIslandRaw = JSON.parse(document.getElementById("det-initial-island").textContent) || "";
+      const initialIslandConfig = JSON.parse(document.getElementById("det-initial-island-config").textContent) || {};
+      const islandOptions = JSON.parse(document.getElementById("det-island-options").textContent) || {};
+      const selectedIslandByGoal = new Map();
+      let pendingIslandSwitch = null;
+      let islandToastTimer = null;
+      const baseDocumentTitle = document.title;
+
+      function islandHue(iid) {
+        return Math.round((Math.max(0, Number(iid) || 0) * 137.508 + 195) % 360);
+      }
+
+      function getGoalIslandId(goalOrName) {
+        if (goalOrName && typeof goalOrName === "object") {
+          return Math.max(0, Number(goalOrName.island_id || 0));
+        }
+        if (typeof goalOrName === "string" && typeof goalsByName !== "undefined") {
+          const g = goalsByName.get(goalOrName);
+          if (g) return Math.max(0, Number(g.island_id || 0));
+          if (selectedIslandByGoal.has(goalOrName)) return Math.max(0, Number(selectedIslandByGoal.get(goalOrName) || 0));
+        }
+        return 0;
+      }
+
+      function getGoalNumIslands(goal) {
+        if (!goal || typeof goal !== "object") return 1;
+        return Math.max(
+          1,
+          Number(goal.num_islands || (goal.island_config && goal.island_config.num_islands) || 1)
+        );
+      }
+
+      function islandScopePrefix(goalName, generation, islandId = getGoalIslandId(goalName)) {
+        return islandId > 0 ? `${goalName}#${islandId}:${generation}:` : `${goalName}:${generation}:`;
+      }
       const csrfToken = "{{ csrf_token }}";
       const CANVAS_SIZE = 64;
       const CONTROL_CARD_SIZE = 160;
@@ -5206,14 +5770,15 @@
         return genomeFingerprint(genome);
       }
 
-      function getExternalEvalEntry(goalName, generation, genome) {
+      function getExternalEvalEntry(goalName, generation, genome, islandId = getGoalIslandId(goalName)) {
         if (!genome) return null;
+        const pfx = islandScopePrefix(goalName, generation, islandId);
         const sha = getKnownGenomeSha(genome);
         if (sha) {
-          const hit = externalEvalCache.get(`${goalName}:${generation}:${sha}`);
+          const hit = externalEvalCache.get(`${pfx}${sha}`);
           if (hit) return hit;
         }
-        return externalEvalCache.get(`${goalName}:${generation}:${genomeFingerprint(genome)}`) || null;
+        return externalEvalCache.get(`${pfx}${genomeFingerprint(genome)}`) || null;
       }
 
       function decodePolicyForTask(genome, taskId) {
@@ -5367,11 +5932,11 @@
         });
       }
 
-      function getCrowdTrustEntry(goalName, generation, genome) {
+      function getCrowdTrustEntry(goalName, generation, genome, islandId = getGoalIslandId(goalName)) {
         if (!genome) return null;
         const sha = getKnownGenomeSha(genome);
         if (!sha) return null;
-        return crowdEvalCache.get(`${goalName}:${generation}:${sha}`) || null;
+        return crowdEvalCache.get(`${islandScopePrefix(goalName, generation, islandId)}${sha}`) || null;
       }
 
       function countGoalCrowdProgress(goal) {
@@ -5379,7 +5944,7 @@
         const total = typeof goal.population_size === "number"
           ? goal.population_size
           : (Array.isArray(goal.genomes) ? goal.genomes.length : 0);
-        const prefix = `${goal.name}:${goal.generation}:`;
+        const prefix = islandScopePrefix(goal.name, goal.generation, getGoalIslandId(goal));
         let cacheVerified = 0;
         let cacheDone = 0;
         for (const [k, ent] of crowdEvalCache.entries()) {
@@ -5444,6 +6009,7 @@
           socket.send(JSON.stringify({
             type: "set_auto_evolve",
             goal: goal.name,
+            island_id: getGoalIslandId(goal),
             enabled: nextEnabled,
           }));
         });
@@ -5984,26 +6550,28 @@
         return fetchServerRollout(taskId, genome, seed, maxSteps, nudge, includeGeoms);
       }
 
-      function ingestCrowdEvalItems(goalName, generation, items, quorumHint = null) {
+      function ingestCrowdEvalItems(goalName, generation, items, quorumHint = null, islandId = getGoalIslandId(goalName)) {
         if (!Array.isArray(items)) return;
         if (typeof quorumHint === "number" && quorumHint > 0) crowdConfig.quorum = quorumHint;
+        const pfx = islandScopePrefix(goalName, generation, islandId);
         for (const it of items) {
           if (!it || !it.hash) continue;
           const stored = normalizeClientEvalEntry(it);
-          if (stored) crowdEvalCache.set(`${goalName}:${generation}:${it.hash}`, stored);
+          if (stored) crowdEvalCache.set(`${pfx}${it.hash}`, stored);
         }
       }
 
       async function fetchCrowdRoomEvals(goal) {
         if (!goal) return [];
-        const url = `${basePath}/api/rooms/${encodeURIComponent(roomName)}/crowd/evals/?goal=${encodeURIComponent(goal.name)}&generation=${encodeURIComponent(goal.generation)}&active_only=1`;
+        const iid = getGoalIslandId(goal);
+        const url = `${basePath}/api/rooms/${encodeURIComponent(roomName)}/crowd/evals/?goal=${encodeURIComponent(goal.name)}&island_id=${encodeURIComponent(iid)}&generation=${encodeURIComponent(goal.generation)}&active_only=1`;
         try {
           const res = await fetch(url);
           const data = await res.json().catch(() => ({}));
           if (res.ok && data.ok && Array.isArray(data.items)) {
             goal._lastCrowdFetchGen = goal.generation;
             goal._lastCrowdFetchPerf = performance.now();
-            ingestCrowdEvalItems(goal.name, goal.generation, data.items, data.quorum);
+            ingestCrowdEvalItems(goal.name, goal.generation, data.items, data.quorum, iid);
             if (Array.isArray(data.rankings)) goal._crowdRankings = data.rankings;
             DetClientAssets.setGoalState(goal.name, { evalsLoaded: true, generation: Number(goal.generation || 0) });
             return data.items;
@@ -6014,6 +6582,7 @@
 
       async function postCrowdRoomResults(goal, results) {
         if (!goal || !Array.isArray(results) || !results.length || crowdContributorState.quarantined) return null;
+        const iid = getGoalIslandId(goal);
         try {
           const res = await fetch(`${basePath}/api/rooms/${encodeURIComponent(roomName)}/crowd/results/`, {
             method: "POST",
@@ -6023,6 +6592,7 @@
             },
             body: JSON.stringify({
               goal: goal.name,
+              island_id: iid,
               generation: goal.generation,
               results,
             }),
@@ -6034,7 +6604,7 @@
             }
             crowdContributorState.quarantined = Boolean(data.quarantined);
             if (Array.isArray(data.items)) {
-              ingestCrowdEvalItems(goal.name, goal.generation, data.items);
+              ingestCrowdEvalItems(goal.name, goal.generation, data.items, null, iid);
             }
             if (Array.isArray(data.rankings)) {
               goal._crowdRankings = data.rankings;
@@ -6070,7 +6640,8 @@
         const originUrl = window.location.origin + (basePath || "");
         const recBatch = pop >= 128 ? Math.max(shardSize, Math.min(32, Math.floor(pop / 32))) : shardSize;
         if (crowdShardCmdEl) {
-          crowdShardCmdEl.textContent = `uv run crowd_worker_${roomName}.py --url ${originUrl} --room ${roomName} --goal "${goal.name}" --batch-size ${recBatch}`;
+          const islandFlag = getGoalNumIslands(goal) > 1 ? ` --island ${getGoalIslandId(goal)}` : "";
+          crowdShardCmdEl.textContent = `uv run crowd_worker_${roomName}.py --url ${originUrl} --room ${roomName} --goal "${goal.name}"${islandFlag} --batch-size ${recBatch}`;
         }
         if (crowdShardSimBtn && !crowdShardSimBtn.dataset.busy) {
           crowdShardSimBtn.disabled = simDone >= pop;
@@ -6106,6 +6677,7 @@
             },
             body: JSON.stringify({
               goal: goal.name,
+              island_id: getGoalIslandId(goal),
               batch_size: claimBatch,
             }),
           });
@@ -6202,23 +6774,25 @@
         });
       }
 
-      function ingestExternalEvalItems(goalName, generation, items) {
+      function ingestExternalEvalItems(goalName, generation, items, islandId = getGoalIslandId(goalName)) {
         if (!Array.isArray(items)) return;
+        const pfx = islandScopePrefix(goalName, generation, islandId);
         for (const it of items) {
           if (!it || !it.hash) continue;
-          const key = `${goalName}:${generation}:${it.hash}`;
+          const key = `${pfx}${it.hash}`;
           externalEvalCache.set(key, it);
         }
       }
 
       async function fetchExternalRoomEvals(goal) {
         if (!goal) return [];
-        const url = `${basePath}/api/rooms/${encodeURIComponent(roomName)}/worker/evals/?goal=${encodeURIComponent(goal.name)}&generation=${encodeURIComponent(goal.generation)}`;
+        const iid = getGoalIslandId(goal);
+        const url = `${basePath}/api/rooms/${encodeURIComponent(roomName)}/worker/evals/?goal=${encodeURIComponent(goal.name)}&island_id=${encodeURIComponent(iid)}&generation=${encodeURIComponent(goal.generation)}`;
         try {
           const res = await fetch(url);
           const data = await res.json().catch(() => ({}));
           if (res.ok && data.ok && Array.isArray(data.items)) {
-            ingestExternalEvalItems(goal.name, goal.generation, data.items);
+            ingestExternalEvalItems(goal.name, goal.generation, data.items, iid);
             return data.items;
           }
         } catch {}
@@ -8059,17 +8633,18 @@
           y,
           visible,
           goal: activeGoalName || "",
+          island_id: getGoalIslandId(activeGoalName || ""),
         }));
       }
 
       const myBroodVotes = new Map();
 
-      function voteKey(goalName, generation, idx) {
-        return `${goalName}:${generation}:${idx}`;
+      function voteKey(goalName, generation, idx, islandId = getGoalIslandId(goalName)) {
+        return `${islandScopePrefix(goalName, generation, islandId)}${idx}`;
       }
 
-      function broodVoteKey(goalName, generation, broodIdx) {
-        return `${goalName}:${generation}:b${broodIdx}`;
+      function broodVoteKey(goalName, generation, broodIdx, islandId = getGoalIslandId(goalName)) {
+        return `${islandScopePrefix(goalName, generation, islandId)}b${broodIdx}`;
       }
 
       function isBroodPhaseGoal(goal) {
@@ -8282,7 +8857,10 @@
 
           const gen = document.createElement("span");
           gen.className = "gen-pill";
-          gen.textContent = `g${goal.generation}`;
+          const tabNumIsl = getGoalNumIslands(goal);
+          gen.textContent = tabNumIsl > 1
+            ? `#${getGoalIslandId(goal)}/${tabNumIsl} · g${goal.generation}`
+            : `g${goal.generation}`;
           btn.appendChild(gen);
 
           btn.addEventListener("click", () => activateGoalTab(name));
@@ -8503,6 +9081,7 @@
         socket.send(JSON.stringify({
           type: "cast_brood_vote",
           goal: goal.name,
+          island_id: Number(goal && goal.island_id || 0),
           generation: goal.generation,
           brood_index: broodIdx,
           candidate_index: candIdx,
@@ -8889,6 +9468,7 @@
         socket.send(JSON.stringify({
           type: "cast_vote",
           goal: goal.name,
+          island_id: Number(goal && goal.island_id || 0),
           generation: goal.generation,
           index: idx,
           vote: targetVal,
@@ -9874,7 +10454,10 @@
         }
         const opBadge = document.createElement("span");
         opBadge.className = "swipe-op-badge";
-        opBadge.innerHTML = `<span class="legend-dot ${opKey}"></span><span>Gen ${goal.generation} \u00b7 ${opKey}</span>`;
+        const migOriginText = (opKey === "migrant" && typeof genome.origin_island === "number")
+          ? ` \u2190 #${genome.origin_island}`
+          : "";
+        opBadge.innerHTML = `<span class="legend-dot ${opKey}"></span><span>Gen ${goal.generation} \u00b7 ${opKey}${migOriginText}</span>`;
         opBadge.title = opMeta.title;
         idGroup.appendChild(opBadge);
         headEl.appendChild(idGroup);
@@ -10390,6 +10973,7 @@
               socket.send(JSON.stringify({
                 type: "hydrate_genomes",
                 goal: goal.name,
+                island_id: getGoalIslandId(goal),
                 generation: goal.generation,
                 indices: chunk,
               }));
@@ -11076,6 +11660,7 @@
           syncViewModeUI(null);
           if (gridPageBarEl) gridPageBarEl.hidden = true;
           syncSimModeUI("image");
+          renderArchipelagoUI(null);
           updateWorkerBanner(null);
           updateCrowdShardBanner(null);
           renderIndividualsPanel(null);
@@ -11124,7 +11709,10 @@
         const taskPrefix = omitTaskPrefix ? "" : `${baseTaskLabel} \u00b7 `;
         const broodSizeMeta = Number(goal.brood_size || 1);
         const broodSuffix = broodSizeMeta > 1 ? ` \u00b7 brood \u00d7${broodSizeMeta}` : "";
-        activeGoalGen.textContent = `${taskPrefix}gen ${goal.generation} \u00b7 pop ${popSize} \u00b7 cap ${mvLimit}v \u00b7 \u03c3 ${sigma} \u00b7 elite ${elitePct}% \u00b7 cross ${crossPct}%${broodSuffix}`;
+        const numIslMeta = getGoalNumIslands(goal);
+        const islandSuffix = numIslMeta > 1 ? ` \u00b7 island #${getGoalIslandId(goal)}/${numIslMeta}` : "";
+        activeGoalGen.textContent = `${taskPrefix}gen ${goal.generation} \u00b7 pop ${popSize} \u00b7 cap ${mvLimit}v \u00b7 \u03c3 ${sigma} \u00b7 elite ${elitePct}% \u00b7 cross ${crossPct}%${broodSuffix}${islandSuffix}`;
+        renderArchipelagoUI(goal);
 
         const inBroodPhase = isBroodPhaseGoal(goal);
         genomeGridEl.classList.toggle("is-brood-grid", inBroodPhase);
@@ -11435,6 +12023,20 @@
               metaRow.appendChild(document.createElement("span"));
             }
 
+            if (genome && genome.op === "migrant" && typeof genome.origin_island === "number") {
+              const migBadge = document.createElement("button");
+              migBadge.type = "button";
+              migBadge.className = "migrant-origin-badge";
+              const srcIsl = genome.origin_island;
+              migBadge.textContent = `\u2190 #${srcIsl}`;
+              migBadge.title = `Migrated from Island #${srcIsl}${typeof genome.origin_gen === "number" ? ` (gen ${genome.origin_gen})` : ""} — click to visit Island #${srcIsl}`;
+              migBadge.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                switchToIsland(goal.name, srcIsl);
+              });
+              metaRow.appendChild(migBadge);
+            }
+
             const hideCardBtn = document.createElement("button");
             hideCardBtn.type = "button";
             hideCardBtn.className = "card-hide-btn";
@@ -11589,6 +12191,7 @@
         crossover: { label: "X", title: "Crossover + mutation" },
         mutation: { label: "M", title: "Mutation" },
         seed: { label: "S", title: "Seeded archive strain" },
+        migrant: { label: "G", title: "Migrant from another island" },
         random: { label: "R", title: "Random founder / immigrant" },
       };
 
@@ -11961,7 +12564,11 @@
             el.className = "lineage-node" + (gen === goal.generation ? " is-live" : "");
             if (nodeUuid) el.dataset.uuid = nodeUuid;
             el.dataset.opTitle = opMeta.title;
-            el.title = `#${node.id}${nodeUuid ? ` · #${nodeUuid}` : ""} · Gen ${node.gen} · ${opMeta.title}${nodeTooltipExtra}` + (
+            el.title = `#${node.id}${nodeUuid ? ` · #${nodeUuid}` : ""} · Gen ${node.gen} · ${opMeta.title}${
+              typeof node.origin_island === "number"
+                ? ` (from Island #${node.origin_island}${typeof node.origin_gen === "number" ? ` gen ${node.origin_gen}` : ""})`
+                : ""
+            }${nodeTooltipExtra}` + (
               Array.isArray(node.parents) && node.parents.length > 0
                 ? ` · parents: ${node.parents.map((p) => `#${p}`).join(", ")}`
                 : ""
@@ -12410,14 +13017,14 @@
         if (!goal || goal._lineageFull || goal._lineageRequested) return;
         if (!socket || socket.readyState !== WebSocket.OPEN) return;
         goal._lineageRequested = true;
-        socket.send(JSON.stringify({ type: "lineage_all", goal: goal.name }));
+        socket.send(JSON.stringify({ type: "lineage_all", goal: goal.name, island_id: getGoalIslandId(goal) }));
       }
 
       function requestActiveLineage(goal) {
         if (!goal || goal.lineage_loaded || goal._lineageActiveRequested) return;
         if (!socket || socket.readyState !== WebSocket.OPEN) return;
         goal._lineageActiveRequested = true;
-        socket.send(JSON.stringify({ type: "lineage_active", goal: goal.name }));
+        socket.send(JSON.stringify({ type: "lineage_active", goal: goal.name, island_id: getGoalIslandId(goal) }));
       }
 
       let chatHistoryOffset = 0;
@@ -12563,6 +13170,7 @@
             g._lineageRequested = false;
             g._lineageActiveRequested = false;
             if (g.genomes_loaded && g.lineage_loaded) mergeLiveLineage(g);
+            if (typeof g.island_id === "number") selectedIslandByGoal.set(g.name, g.island_id);
             syncGoalDeadline(g);
             syncMyVotesFromGoal(g);
             goalsByName.set(g.name, g);
@@ -12600,11 +13208,23 @@
         } else if (data.type === "goal_updated") {
           const g = data.goal;
           if (g) {
+            const prevG = goalsByName.get(g.name);
             g.genomes_loaded = g.genomes_loaded !== false;
             g.lineage_loaded = g.lineage_loaded !== false && Array.isArray(g.lineage) && g.lineage.length > 0;
             g._lineageFull = false;
             g._lineageRequested = false;
             g._lineageActiveRequested = false;
+            if (typeof g.island_id === "number") {
+              selectedIslandByGoal.set(g.name, g.island_id);
+              if (!g.island_loading && pendingIslandSwitch && pendingIslandSwitch.goal === g.name && pendingIslandSwitch.islandId === g.island_id) {
+                pendingIslandSwitch = null;
+              }
+              if (prevG && prevG.island_id === g.island_id) {
+                if (typeof g.island_researchers !== "number" && typeof prevG.island_researchers === "number") g.island_researchers = prevG.island_researchers;
+                if (typeof g.total_researchers !== "number" && typeof prevG.total_researchers === "number") g.total_researchers = prevG.total_researchers;
+                if (!g.island_reason && prevG.island_reason) g.island_reason = prevG.island_reason;
+              }
+            }
             if (g.genomes_loaded) {
               if (g.lineage_loaded) mergeLiveLineage(g);
               if (g.name === activeGoalName) {
@@ -12618,7 +13238,10 @@
             DetClientAssets.syncGoalSnapshot(g);
             renderGoalTabs();
             if (g.name === activeGoalName) {
-              if (!g.genomes_loaded) {
+              if (g.island_loading) {
+                activeGoalRenderToken += 1;
+                renderActiveGoal(true);
+              } else if (!g.genomes_loaded) {
                 activeGoalRenderToken += 1;
                 renderActiveGoal(true);
                 requestGoalSelection(g.name, true);
@@ -12634,9 +13257,74 @@
               }
             }
           }
+        } else if (data.type === "island_assigned") {
+          const g = goalsByName.get(data.goal);
+          const nextIid = Math.max(0, Number(data.island_id || 0));
+          const numIsl = Math.max(1, Number(data.num_islands || 1));
+          const prevIid = g ? getGoalIslandId(g) : (selectedIslandByGoal.has(data.goal) ? selectedIslandByGoal.get(data.goal) : null);
+          selectedIslandByGoal.set(data.goal, nextIid);
+          if (g) {
+            g.island_id = nextIid;
+            g.num_islands = numIsl;
+            if (data.island_config && typeof data.island_config === "object") g.island_config = data.island_config;
+            if (data.island_neighbors && typeof data.island_neighbors === "object") g.island_neighbors = data.island_neighbors;
+            if (typeof data.island_researchers === "number") g.island_researchers = data.island_researchers;
+            if (typeof data.total_researchers === "number") g.total_researchers = data.total_researchers;
+            if (typeof data.pending_immigrants === "number") g.pending_immigrants = data.pending_immigrants;
+            if (typeof data.migrants_sent === "number") g.migrants_sent = data.migrants_sent;
+            if (typeof data.migrants_received === "number") g.migrants_received = data.migrants_received;
+            if (typeof data.reason === "string") g.island_reason = data.reason;
+            if (data.loading) {
+              pendingIslandSwitch = { goal: data.goal, islandId: nextIid };
+            } else if (pendingIslandSwitch && pendingIslandSwitch.goal === data.goal && pendingIslandSwitch.islandId === nextIid) {
+              pendingIslandSwitch = null;
+            }
+            if (data.goal === activeGoalName) {
+              if (prevIid !== null && prevIid !== nextIid) {
+                clearAllCursors();
+                if (data.reason === "selected" || data.reason === "rebalanced") {
+                  showIslandToast(`Switched to Island #${nextIid} of ${numIsl}`);
+                }
+              }
+              renderArchipelagoUI(g);
+              renderGoalTabs();
+            }
+          }
+          if (data.goal === activeGoalName && numIsl > 1) {
+            syncIslandUrl(nextIid, numIsl);
+          }
+          if (islandsModalEl && !islandsModalEl.hidden && data.goal === activeGoalName) {
+            requestIslandsOverview(islandsModalOffset, islandsModalFilter);
+          }
+        } else if (data.type === "islands_overview") {
+          renderIslandsOverviewModal(data);
+        } else if (data.type === "island_migration") {
+          const g = goalsByName.get(data.goal);
+          const evIid = Math.max(0, Number(data.island_id || 0));
+          if (g && getGoalIslandId(g) === evIid) {
+            if (typeof data.pending_immigrants === "number") g.pending_immigrants = data.pending_immigrants;
+            if (data.goal === activeGoalName) renderArchipelagoUI(g);
+            if (data.direction === "inbound_queued") {
+              showIslandToast(`+${data.count || 1} migrant${(data.count || 1) === 1 ? "" : "s"} arrived in inbox from Island #${data.src_island}`);
+            } else {
+              const parts = [];
+              if (Array.isArray(data.received) && data.received.length) {
+                const rc = data.received.reduce((acc, x) => acc + (x.count || 0), 0);
+                const srcs = data.received.map((x) => `#${x.src}`).join(", ");
+                parts.push(`Absorbed ${rc} migrant${rc === 1 ? "" : "s"} from ${srcs}`);
+              }
+              if (Array.isArray(data.sent) && data.sent.length) {
+                const sc = data.sent.reduce((acc, x) => acc + (x.count || 0), 0);
+                const dsts = data.sent.map((x) => `#${x.dst}`).join(", ");
+                parts.push(`Sent ${sc} \u2192 ${dsts}`);
+              }
+              if (parts.length) showIslandToast(`Island #${evIid}: ${parts.join(" · ")}`);
+            }
+          }
         } else if (data.type === "genomes_hydrated") {
           const g = goalsByName.get(data.goal);
-          if (g && data.generation === g.generation && Array.isArray(data.items) && Array.isArray(g.genomes)) {
+          const hidIid = typeof data.island_id === "number" ? data.island_id : getGoalIslandId(g);
+          if (g && getGoalIslandId(g) === hidIid && data.generation === g.generation && Array.isArray(data.items) && Array.isArray(g.genomes)) {
             for (const item of data.items) {
               if (item && typeof item.index === "number" && item.genome && g.genomes[item.index]) {
                 Object.assign(g.genomes[item.index], item.genome);
@@ -12687,25 +13375,27 @@
         } else if (data.type === "worker_eval_updated") {
           if (data.goal && Array.isArray(data.items)) {
             const g = goalsByName.get(data.goal);
+            const evIid = typeof data.island_id === "number" ? data.island_id : getGoalIslandId(g);
             const gSpec = g ? getTaskSpec(goalTaskId(g)) : null;
             if (gSpec && gSpec.crowd_contribute) {
-              ingestCrowdEvalItems(data.goal, data.generation, data.items);
-              if (g && g.generation === data.generation && Array.isArray(data.rankings)) {
+              ingestCrowdEvalItems(data.goal, data.generation, data.items, null, evIid);
+              if (g && getGoalIslandId(g) === evIid && g.generation === data.generation && Array.isArray(data.rankings)) {
                 g._crowdRankings = data.rankings;
               }
-              if (g && g.generation === data.generation && data.goal === activeGoalName) {
+              if (g && getGoalIslandId(g) === evIid && g.generation === data.generation && data.goal === activeGoalName) {
                 syncCrowdBadgesInDom(g);
               }
             } else {
-              ingestExternalEvalItems(data.goal, data.generation, data.items);
-              if (g && g.generation === data.generation && data.goal === activeGoalName) {
+              ingestExternalEvalItems(data.goal, data.generation, data.items, evIid);
+              if (g && getGoalIslandId(g) === evIid && g.generation === data.generation && data.goal === activeGoalName) {
                 renderActiveGoal(true);
               }
             }
           }
         } else if (data.type === "votes_updated") {
           const g = goalsByName.get(data.goal);
-          if (g) {
+          const vIid = typeof data.island_id === "number" ? data.island_id : getGoalIslandId(g);
+          if (g && getGoalIslandId(g) === vIid) {
             const prevVotes = Array.isArray(g.votes) ? g.votes : null;
             g.votes = data.votes || [];
             g.total_votes = data.total_votes || 0;
@@ -12751,7 +13441,8 @@
           }
         } else if (data.type === "brood_votes_updated") {
           const g = goalsByName.get(data.goal);
-          if (g && isBroodPhaseGoal(g) && Array.isArray(data.brood_votes)) {
+          const bIid = typeof data.island_id === "number" ? data.island_id : getGoalIslandId(g);
+          if (g && getGoalIslandId(g) === bIid && isBroodPhaseGoal(g) && Array.isArray(data.brood_votes)) {
             for (let bi = 0; bi < g.brood.groups.length && bi < data.brood_votes.length; bi++) {
               g.brood.groups[bi].votes = data.brood_votes[bi];
             }
@@ -12850,6 +13541,12 @@
         params.set("chat_limit", "25");
         const focusTarget = activeGoalName || initialGoal || "";
         if (focusTarget) params.set("focus", focusTarget);
+        const preferredIsland = (focusTarget && selectedIslandByGoal.has(focusTarget))
+          ? String(selectedIslandByGoal.get(focusTarget))
+          : initialIslandRaw;
+        if (preferredIsland !== "" && /^\d+$/.test(preferredIsland)) {
+          params.set("island", preferredIsland);
+        }
         if (isPrivateRoom && initialGoal) params.set("goal", initialGoal);
         if (isPrivateRoom && initialTask && initialTask !== "image") params.set("task", initialTask);
         if (isPrivateRoom && Object.keys(initialEnvParams).length > 0) {
@@ -13388,6 +14085,7 @@
         const eliteFrac = parseEliteValue(newRoomEliteInput);
         const crossoverRate = parseCrossoverValue(newRoomCrossoverInput);
         const broodSize = parseBroodSizeValue(newRoomBroodInput);
+        const islandCfgPayload = readIslandFormConfig("new-room");
         const description = newRoomDescriptionInput.value.trim();
         const envParams = collectEnvHyperparams(newRoomEnvHyperparamsEl);
         const enableWorkerInput = document.getElementById("new-room-enable-worker");
@@ -13416,6 +14114,9 @@
             formData.append("elite_frac", eliteFrac.toFixed(2));
             formData.append("crossover_rate", crossoverRate.toFixed(2));
             formData.append("brood_size", String(broodSize));
+            if (islandCfgPayload.num_islands > 1) {
+              formData.append("island_config", JSON.stringify(islandCfgPayload));
+            }
             if (enableWorker) formData.append("enable_worker", "true");
             for (const item of stagedStrains) {
               formData.append("weights", item.file, item.file.name);
@@ -13444,6 +14145,7 @@
                 elite_frac: eliteFrac,
                 crossover_rate: crossoverRate,
                 brood_size: broodSize,
+                ...(islandCfgPayload.num_islands > 1 ? { island_config: islandCfgPayload, ...islandCfgPayload } : {}),
                 enable_worker: enableWorker,
               }),
             });
@@ -13453,7 +14155,7 @@
             throw new Error(data.error || "Could not create room.");
           }
           let targetUrl = data.url;
-          if (stagedStrains.length === 0 && taskId === "image") {
+          if (stagedStrains.length === 0 && taskId === "image" && islandCfgPayload.num_islands <= 1) {
             const taskDefaultElite = typeof taskSpec.default_elite_frac === "number"
               ? taskSpec.default_elite_frac
               : initialEliteFrac;
@@ -13564,6 +14266,7 @@
           const eliteFrac = parseEliteValue(emptyEliteInput);
           const crossoverRate = parseCrossoverValue(emptyCrossoverInput);
           const broodSize = parseBroodSizeValue(emptyBroodInput);
+          const emptyIslandCfg = readIslandFormConfig("empty");
           if (emptyPopInput) emptyPopInput.value = String(pop);
           if (emptyMinVotesInput) emptyMinVotesInput.value = String(minVotes);
           if (emptyMaxVotesInput) emptyMaxVotesInput.value = String(mv);
@@ -13587,6 +14290,7 @@
             elite_frac: eliteFrac,
             crossover_rate: crossoverRate,
             brood_size: broodSize,
+            ...(emptyIslandCfg.num_islands > 1 ? { island_config: emptyIslandCfg, ...emptyIslandCfg } : {}),
           }));
           activeGoalName = goal;
           emptyGoalInput.value = "";
@@ -13669,9 +14373,493 @@
             return;
           }
           evolveNowBtn.disabled = true;
-          socket.send(JSON.stringify({ type: "evolve_now", goal: activeGoalName }));
+          socket.send(JSON.stringify({
+            type: "evolve_now",
+            goal: activeGoalName,
+            island_id: getGoalIslandId(goal),
+          }));
         });
       }
+
+      // ---- Archipelago Island Identity, Switcher & Migration Flow UI ----
+      const headerIslandPillEl = document.getElementById("header-island-pill");
+      const headerIslandTextEl = document.getElementById("header-island-text");
+      const archBarEl = document.getElementById("archipelago-bar");
+      const archYouLabelEl = document.getElementById("arch-you-label");
+      const archReasonPillEl = document.getElementById("arch-reason-pill");
+      const archOccPillEl = document.getElementById("arch-occ-pill");
+      const archMigPillEl = document.getElementById("arch-mig-pill");
+      const archInboxPillEl = document.getElementById("arch-inbox-pill");
+      const archLoadingPillEl = document.getElementById("arch-loading-pill");
+      const archFlowEl = document.getElementById("arch-flow");
+      const archQuickStripEl = document.getElementById("arch-quick-strip");
+      const archPrevBtn = document.getElementById("arch-prev-btn");
+      const archNextBtn = document.getElementById("arch-next-btn");
+      const archJumpForm = document.getElementById("arch-jump-form");
+      const archJumpInput = document.getElementById("arch-jump-input");
+      const archRebalanceBtn = document.getElementById("arch-rebalance-btn");
+      const archCopyLinkBtn = document.getElementById("arch-copy-link-btn");
+      const archMapBtn = document.getElementById("arch-map-btn");
+      const islandsModalEl = document.getElementById("islands-modal");
+      const islandsModalTitleEl = document.getElementById("islands-modal-title");
+      const islandsModalCloseBtn = document.getElementById("islands-modal-close");
+      const islandsModalSummaryEl = document.getElementById("islands-modal-summary");
+      const islandsMapGridEl = document.getElementById("islands-map-grid");
+      const islandsModalJumpForm = document.getElementById("islands-modal-jump");
+      const islandsModalJumpInput = document.getElementById("islands-modal-jump-input");
+      const islandsModalRebalanceBtn = document.getElementById("islands-modal-rebalance-btn");
+      const islandsPageInfoEl = document.getElementById("islands-page-info");
+      const islandsPagePrevBtn = document.getElementById("islands-page-prev");
+      const islandsPageNextBtn = document.getElementById("islands-page-next");
+      const islandToastEl = document.getElementById("island-toast");
+
+      let islandsModalOffset = 0;
+      const ISLANDS_MODAL_LIMIT = 64;
+      let islandsModalFilter = "all";
+      let islandsModalMatchedTotal = 0;
+
+      function showIslandToast(text) {
+        if (!islandToastEl || !text) return;
+        islandToastEl.textContent = text;
+        islandToastEl.hidden = false;
+        if (islandToastTimer) clearTimeout(islandToastTimer);
+        islandToastTimer = setTimeout(() => {
+          islandToastEl.hidden = true;
+        }, 3400);
+      }
+
+      function syncIslandUrl(islandId, numIslands) {
+        try {
+          const u = new URL(window.location.href);
+          if (numIslands > 1) {
+            u.searchParams.set("island", String(islandId));
+          } else {
+            u.searchParams.delete("island");
+          }
+          window.history.replaceState(null, "", u.toString());
+        } catch {}
+      }
+
+      function mkEl(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined) node.textContent = text;
+        return node;
+      }
+
+      function switchToIsland(goalName, targetIslandId) {
+        const g = goalsByName.get(goalName || activeGoalName);
+        if (!g) return;
+        const k = getGoalNumIslands(g);
+        if (k <= 1 || !socket || socket.readyState !== WebSocket.OPEN) return;
+        const clamped = ((Math.trunc(Number(targetIslandId)) % k) + k) % k;
+        pendingIslandSwitch = { goal: g.name, islandId: clamped };
+        selectedIslandByGoal.set(g.name, clamped);
+        syncIslandUrl(clamped, k);
+        clearAllCursors();
+        if (archLoadingPillEl) {
+          archLoadingPillEl.textContent = `Switching to Island #${clamped}...`;
+          archLoadingPillEl.hidden = false;
+        }
+        socket.send(JSON.stringify({ type: "select_island", goal: g.name, island_id: clamped }));
+      }
+
+      function stepActiveIsland(delta) {
+        const g = goalsByName.get(activeGoalName);
+        if (g && getGoalNumIslands(g) > 1) switchToIsland(g.name, getGoalIslandId(g) + delta);
+      }
+
+      function requestRebalanceIsland(goalName) {
+        const g = goalsByName.get(goalName || activeGoalName);
+        if (!g || getGoalNumIslands(g) <= 1 || !socket || socket.readyState !== WebSocket.OPEN) return;
+        if (archLoadingPillEl) {
+          archLoadingPillEl.textContent = "Rebalancing island...";
+          archLoadingPillEl.hidden = false;
+        }
+        socket.send(JSON.stringify({ type: "rebalance_island", goal: g.name }));
+      }
+
+      function renderArchipelagoUI(goal) {
+        const numIsl = getGoalNumIslands(goal);
+        if (!goal || numIsl <= 1) {
+          if (headerIslandPillEl) headerIslandPillEl.hidden = true;
+          if (archBarEl) archBarEl.hidden = true;
+          document.title = baseDocumentTitle;
+          return;
+        }
+        const iid = getGoalIslandId(goal);
+        ensureDeferredUiStyles();
+        const hue = String(islandHue(iid));
+        const ic = goal.island_config || {};
+        const totalPop = numIsl * Number(goal.population_size || (goal.genomes ? goal.genomes.length : 0) || 1);
+        document.title = `Island #${iid}/${numIsl} \u00b7 ${goal.name} \u00b7 ${baseDocumentTitle}`;
+
+        if (headerIslandPillEl && headerIslandTextEl) {
+          headerIslandPillEl.style.setProperty("--island-hue", hue);
+          headerIslandTextEl.textContent = `Island #${iid} / ${numIsl}`;
+          headerIslandPillEl.hidden = false;
+        }
+        if (archBarEl) {
+          archBarEl.style.setProperty("--island-hue", hue);
+          archBarEl.hidden = false;
+        }
+        if (archYouLabelEl) {
+          archYouLabelEl.textContent = `You are on Island #${iid} of ${numIsl}`;
+        }
+        if (archReasonPillEl) {
+          const reasonMap = {
+            sharded: `sharded (${ic.shard_strategy || "least_loaded"})`,
+            sticky: "sticky session",
+            requested: "linked",
+            selected: "switched",
+            rebalanced: "auto-hopped",
+          };
+          const rLabel = reasonMap[goal.island_reason] || "";
+          archReasonPillEl.textContent = rLabel;
+          archReasonPillEl.hidden = !rLabel;
+        }
+        if (archOccPillEl) {
+          const here = Math.max(1, Number(goal.island_researchers || 1));
+          const statsTotal = goal.archipelago_stats && typeof goal.archipelago_stats.total_researchers === "number"
+            ? goal.archipelago_stats.total_researchers
+            : null;
+          const allR = Math.max(here, Number(goal.total_researchers ?? statsTotal ?? here));
+          archOccPillEl.textContent = `${here} on #${iid} \u00b7 ${allR} in room`;
+        }
+        if (archMigPillEl) {
+          const iv = Number(ic.migration_interval ?? 5);
+          const mc = Number(ic.migration_count ?? 2);
+          const topo = ic.migration_topology || "ring_cw";
+          const dir = ic.migration_direction || "forward";
+          const sel = ic.migrant_selection || "elites";
+          const rep = ic.migrant_replacement || "replace_worst";
+          const nextIn = iv > 0 ? (iv - (Number(goal.generation || 0) % iv)) : 0;
+          archMigPillEl.textContent = iv > 0
+            ? `${topo} (${dir}) \u00b7 ${mc} ${sel} \u2192 ${rep} \u00b7 next ${nextIn}g \u00b7 \u2191${goal.migrants_sent || 0} \u2193${goal.migrants_received || 0}`
+            : `isolated \u00b7 ${totalPop.toLocaleString()} total`;
+        }
+        if (archInboxPillEl) {
+          const inbox = Math.max(0, Number(goal.pending_immigrants || 0));
+          archInboxPillEl.textContent = `+${inbox} incoming`;
+          archInboxPillEl.hidden = inbox <= 0;
+        }
+        if (archLoadingPillEl) {
+          const isLoading = Boolean(
+            (pendingIslandSwitch && pendingIslandSwitch.goal === goal.name) || goal.island_loading === true
+          );
+          if (isLoading && pendingIslandSwitch) {
+            archLoadingPillEl.textContent = `Loading Island #${pendingIslandSwitch.islandId}...`;
+          }
+          archLoadingPillEl.hidden = !isLoading;
+        }
+        if (archJumpInput) {
+          archJumpInput.max = String(numIsl - 1);
+          archJumpInput.placeholder = `0\u2013${numIsl - 1}`;
+        }
+
+        if (archFlowEl) {
+          archFlowEl.replaceChildren();
+          const nb = goal.island_neighbors || {};
+          const incoming = Array.isArray(nb.in) ? nb.in : [];
+          const outgoing = Array.isArray(nb.out) ? nb.out : [];
+          if (incoming.length || outgoing.length) {
+            const makeNbBtn = (target, label, title) => {
+              const btn = mkEl("button", "arch-neighbor-btn", label);
+              btn.type = "button";
+              btn.title = title;
+              btn.addEventListener("click", () => switchToIsland(goal.name, target));
+              return btn;
+            };
+            const cur = mkEl("span", "arch-neighbor-btn is-current", `#${iid}`);
+            cur.title = `You are currently on Island #${iid}`;
+            const inSet = new Set(incoming);
+            const isSymmetric = incoming.length > 0 && incoming.length === outgoing.length && outgoing.every((x) => inSet.has(x));
+            if (isSymmetric) {
+              archFlowEl.appendChild(cur);
+              for (const peer of outgoing) {
+                archFlowEl.appendChild(makeNbBtn(peer, `\u2194 #${peer}`, `Bidirectional migration neighbor: Island #${peer} \u2014 click to switch`));
+              }
+            } else {
+              for (const src of incoming) {
+                archFlowEl.appendChild(makeNbBtn(src, `\u2190 #${src}`, `Incoming migration source: Island #${src} \u2014 click to switch`));
+              }
+              archFlowEl.appendChild(cur);
+              for (const dst of outgoing) {
+                archFlowEl.appendChild(makeNbBtn(dst, `#${dst} \u2192`, `Outgoing migration target: Island #${dst} \u2014 click to switch`));
+              }
+            }
+          }
+        }
+
+        if (archQuickStripEl) {
+          archQuickStripEl.hidden = numIsl > 12;
+          if (numIsl <= 12) {
+            archQuickStripEl.replaceChildren(mkEl("span", "arch-meta-pill", "Switch:"));
+            for (let i = 0; i < numIsl; i++) {
+              const btn = mkEl("button", "arch-neighbor-btn" + (i === iid ? " is-current" : ""), i === iid ? `#${i} (you)` : `#${i}`);
+              btn.type = "button";
+              btn.style.setProperty("--island-hue", String(islandHue(i)));
+              btn.title = i === iid ? `You are on Island #${i}` : `Switch to Island #${i}`;
+              btn.addEventListener("click", () => switchToIsland(goal.name, i));
+              archQuickStripEl.appendChild(btn);
+            }
+          }
+        }
+      }
+
+      async function requestIslandsOverview(offset = 0, filter = "all") {
+        const g = goalsByName.get(activeGoalName);
+        if (!g || getGoalNumIslands(g) <= 1) return;
+        islandsModalOffset = Math.max(0, Number(offset || 0));
+        islandsModalFilter = String(filter || "all");
+        if (socket && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({
+            type: "islands_overview",
+            goal: g.name,
+            offset: islandsModalOffset,
+            limit: ISLANDS_MODAL_LIMIT,
+            filter: islandsModalFilter,
+          }));
+          return;
+        }
+        try {
+          const qs = new URLSearchParams({
+            goal: g.name,
+            offset: String(islandsModalOffset),
+            limit: String(ISLANDS_MODAL_LIMIT),
+            filter: islandsModalFilter,
+          });
+          const res = await fetch(`${basePath}/api/rooms/${encodeURIComponent(roomName)}/islands/?${qs}`);
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.ok) renderIslandsOverviewModal(data);
+        } catch {}
+      }
+
+      function renderIslandsOverviewModal(data) {
+        if (!islandsModalEl || !islandsMapGridEl) return;
+        const goalKey = data.goal || activeGoalName;
+        const g = goalsByName.get(goalKey);
+        const curIid = g ? getGoalIslandId(g) : 0;
+        const numIsl = Math.max(1, Number(data.num_islands || 1));
+        const matched = Number(data.matched_total ?? numIsl);
+        islandsModalMatchedTotal = matched;
+        const offset = Number(data.offset || 0);
+        const items = Array.isArray(data.items) ? data.items : [];
+        if (islandsModalTitleEl) {
+          islandsModalTitleEl.textContent = `${roomName} \u00b7 ${goalKey} \u00b7 Switch Island (You: #${curIid} / ${numIsl})`;
+        }
+        if (islandsModalSummaryEl) {
+          const totPop = Number(data.total_population_size || (numIsl * Number(data.island_pop_size || 0)));
+          const resCnt = Number(data.total_researchers || 0);
+          islandsModalSummaryEl.textContent = `${numIsl} islands \u00d7 ${data.island_pop_size || "?"} = ${totPop.toLocaleString()} individuals \u00b7 ${resCnt} researcher${resCnt === 1 ? "" : "s"} \u00b7 ${data.hot_count || 0} hot in RAM \u00b7 ${data.materialized_count || 0} materialized`;
+        }
+        if (islandsModalJumpInput) {
+          islandsModalJumpInput.max = String(numIsl - 1);
+          islandsModalJumpInput.placeholder = `0\u2013${numIsl - 1}`;
+        }
+        islandsMapGridEl.replaceChildren();
+        if (!items.length) {
+          const empty = mkEl("div", "", "No islands match this filter.");
+          empty.style.cssText = "grid-column:1/-1;padding:1.2rem;text-align:center;color:var(--muted);font-family:var(--mono);font-size:0.75rem;";
+          islandsMapGridEl.appendChild(empty);
+        } else {
+          for (const it of items) {
+            const isYou = it.id === curIid;
+            const tile = mkEl("button", "island-tile" + (isYou ? " is-you" : "") + (!it.hot ? " is-cold" : ""));
+            tile.type = "button";
+            tile.style.setProperty("--island-hue", String(islandHue(it.id)));
+
+            const head = mkEl("div", "island-tile-head");
+            const titleWrap = mkEl("span");
+            titleWrap.style.cssText = "display:inline-flex;align-items:center;gap:0.32rem;";
+            titleWrap.append(mkEl("span", "island-swatch"), document.createTextNode(`Island #${it.id}`));
+            const rightBadge = isYou ? mkEl("span", "island-you-tag", "YOU") : mkEl("span", "", `g${it.generation || 0}`);
+            if (!isYou) rightBadge.style.cssText = "opacity:0.65;font-weight:500;";
+            head.append(titleWrap, rightBadge);
+
+            const statusTag = it.evolving ? "evolving" : (it.hot ? "hot" : (it.materialized ? "cold" : "unseeded"));
+            const row1 = mkEl("div", "island-tile-row");
+            row1.append(mkEl("span", "", `g${it.generation || 0} \u00b7 ${it.phase || "voting"}`), mkEl("span", "", statusTag));
+
+            const rCnt = Number(it.researchers || 0);
+            const inb = Number(it.pending_immigrants || 0);
+            const migTxt = `${inb > 0 ? `+${inb} in \u00b7 ` : ""}\u2191${it.migrants_sent || 0} \u2193${it.migrants_received || 0}`;
+            const row2 = mkEl("div", "island-tile-row");
+            row2.append(mkEl("span", "", `${rCnt} user${rCnt === 1 ? "" : "s"}`), mkEl("span", "", migTxt));
+
+            tile.append(head, row1, row2);
+            tile.addEventListener("click", () => {
+              closeIslandsModal();
+              if (!isYou) switchToIsland(goalKey, it.id);
+            });
+            islandsMapGridEl.appendChild(tile);
+          }
+        }
+        if (islandsPageInfoEl) {
+          islandsPageInfoEl.textContent = matched > 0 ? `Showing ${offset + 1}\u2013${offset + items.length} of ${matched} islands` : "0 islands";
+        }
+        if (islandsPagePrevBtn) islandsPagePrevBtn.disabled = offset <= 0;
+        if (islandsPageNextBtn) islandsPageNextBtn.disabled = offset + items.length >= matched;
+      }
+
+      async function openIslandsModal() {
+        const g = goalsByName.get(activeGoalName);
+        if (!islandsModalEl || !g || getGoalNumIslands(g) <= 1) return;
+        await ensureDeferredUiStyles();
+        islandsModalEl.hidden = false;
+        requestIslandsOverview(islandsModalOffset, islandsModalFilter);
+      }
+
+      function closeIslandsModal() {
+        if (islandsModalEl) islandsModalEl.hidden = true;
+      }
+
+      function bindJumpForm(formEl, inputEl, closeFirst) {
+        if (!formEl || !inputEl) return;
+        formEl.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const val = parseInt(inputEl.value, 10);
+          if (Number.isNaN(val)) return;
+          if (closeFirst) closeIslandsModal();
+          switchToIsland(activeGoalName, val);
+          inputEl.value = "";
+        });
+      }
+
+      if (headerIslandPillEl) headerIslandPillEl.addEventListener("click", openIslandsModal);
+      if (archMapBtn) archMapBtn.addEventListener("click", openIslandsModal);
+      if (islandsModalCloseBtn) islandsModalCloseBtn.addEventListener("click", closeIslandsModal);
+      if (islandsModalEl) {
+        islandsModalEl.addEventListener("click", (e) => {
+          if (e.target === islandsModalEl) closeIslandsModal();
+        });
+        islandsModalEl.querySelectorAll("[data-island-filter]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            islandsModalFilter = btn.dataset.islandFilter || "all";
+            islandsModalOffset = 0;
+            islandsModalEl.querySelectorAll("[data-island-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+            requestIslandsOverview(0, islandsModalFilter);
+          });
+        });
+      }
+      if (archPrevBtn) archPrevBtn.addEventListener("click", () => stepActiveIsland(-1));
+      if (archNextBtn) archNextBtn.addEventListener("click", () => stepActiveIsland(1));
+      bindJumpForm(archJumpForm, archJumpInput, false);
+      bindJumpForm(islandsModalJumpForm, islandsModalJumpInput, true);
+      if (archRebalanceBtn) archRebalanceBtn.addEventListener("click", () => requestRebalanceIsland(activeGoalName));
+      if (islandsModalRebalanceBtn) {
+        islandsModalRebalanceBtn.addEventListener("click", () => {
+          closeIslandsModal();
+          requestRebalanceIsland(activeGoalName);
+        });
+      }
+      if (archCopyLinkBtn) {
+        archCopyLinkBtn.addEventListener("click", async () => {
+          const g = goalsByName.get(activeGoalName);
+          if (!g) return;
+          const u = new URL(window.location.href);
+          u.searchParams.set("goal", g.name);
+          u.searchParams.set("island", String(getGoalIslandId(g)));
+          try {
+            await navigator.clipboard.writeText(u.toString());
+            archCopyLinkBtn.textContent = "Copied!";
+            setTimeout(() => { archCopyLinkBtn.textContent = "Link"; }, 1400);
+          } catch {}
+        });
+      }
+      if (islandsPagePrevBtn) {
+        islandsPagePrevBtn.addEventListener("click", () => {
+          requestIslandsOverview(Math.max(0, islandsModalOffset - ISLANDS_MODAL_LIMIT), islandsModalFilter);
+        });
+      }
+      if (islandsPageNextBtn) {
+        islandsPageNextBtn.addEventListener("click", () => {
+          if (islandsModalOffset + ISLANDS_MODAL_LIMIT < islandsModalMatchedTotal) {
+            requestIslandsOverview(islandsModalOffset + ISLANDS_MODAL_LIMIT, islandsModalFilter);
+          }
+        });
+      }
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && islandsModalEl && !islandsModalEl.hidden) {
+          closeIslandsModal();
+          return;
+        }
+        const tag = ((document.activeElement && document.activeElement.tagName) || "").toUpperCase();
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        if (islandsModalEl && !islandsModalEl.hidden) return;
+        if (e.key === "[" || e.key === "]") {
+          const g = goalsByName.get(activeGoalName);
+          if (!g || getGoalNumIslands(g) <= 1) return;
+          e.preventDefault();
+          stepActiveIsland(e.key === "]" ? 1 : -1);
+        }
+      });
+
+      function readIslandFormConfig(prefix) {
+        const numEl = document.getElementById(`${prefix}-num-islands`);
+        const ivEl = document.getElementById(`${prefix}-mig-interval`);
+        const cntEl = document.getElementById(`${prefix}-mig-count`);
+        const selEl = document.getElementById(`${prefix}-mig-select`);
+        const repEl = document.getElementById(`${prefix}-mig-replace`);
+        const topoEl = document.getElementById(`${prefix}-mig-topo`);
+        const dirEl = document.getElementById(`${prefix}-mig-dir`);
+        const shardEl = document.getElementById(`${prefix}-shard-strategy`);
+        const capEl = document.getElementById(`${prefix}-team-cap`);
+        const edgesEl = document.getElementById(`${prefix}-mig-edges`);
+        const parseIntSafe = (el, fallback, lo, hi) => {
+          const v = parseInt(el && el.value, 10);
+          return Math.max(lo, Math.min(hi, Number.isNaN(v) ? fallback : v));
+        };
+        const numIslands = parseIntSafe(numEl, 1, 1, 1024);
+        return {
+          num_islands: numIslands,
+          migration_interval: parseIntSafe(ivEl, 5, 0, 1000),
+          migration_count: parseIntSafe(cntEl, 2, 0, 256),
+          migrant_selection: (selEl && selEl.value) || "elites",
+          migrant_replacement: (repEl && repEl.value) || "replace_worst",
+          migration_topology: (topoEl && topoEl.value) || "ring_cw",
+          migration_direction: (dirEl && dirEl.value) || "forward",
+          migration_edges: (edgesEl && edgesEl.value.trim()) || "",
+          shard_strategy: (shardEl && shardEl.value) || "least_loaded",
+          target_researchers_per_island: parseIntSafe(capEl, 1, 1, 64),
+        };
+      }
+
+      function wireIslandFormControls(prefix, popInputEl) {
+        const numEl = document.getElementById(`${prefix}-num-islands`);
+        const topoEl = document.getElementById(`${prefix}-mig-topo`);
+        const edgesWrap = document.getElementById(`${prefix}-mig-edges-wrap`);
+        const capLabel = document.getElementById(`${prefix}-island-capacity`);
+        const selEl = document.getElementById(`${prefix}-mig-select`);
+        const repEl = document.getElementById(`${prefix}-mig-replace`);
+        const dirEl = document.getElementById(`${prefix}-mig-dir`);
+        const shardEl = document.getElementById(`${prefix}-shard-strategy`);
+        if (selEl && initialIslandConfig.migrant_selection) selEl.value = initialIslandConfig.migrant_selection;
+        if (repEl && initialIslandConfig.migrant_replacement) repEl.value = initialIslandConfig.migrant_replacement;
+        if (topoEl && initialIslandConfig.migration_topology) topoEl.value = initialIslandConfig.migration_topology;
+        if (dirEl && initialIslandConfig.migration_direction) dirEl.value = initialIslandConfig.migration_direction;
+        if (shardEl && initialIslandConfig.shard_strategy) shardEl.value = initialIslandConfig.shard_strategy;
+
+        const sync = () => {
+          const k = Math.max(1, Math.min(1024, parseInt(numEl && numEl.value, 10) || 1));
+          const p = Math.max(3, parseInt(popInputEl && popInputEl.value, 10) || initialPop || 30);
+          if (capLabel) {
+            capLabel.textContent = k > 1
+              ? `${k} islands \u00d7 ${p} = ${(k * p).toLocaleString()} total`
+              : "1 island (standard)";
+          }
+          if (edgesWrap && topoEl) {
+            edgesWrap.hidden = topoEl.value !== "custom";
+          }
+        };
+        if (numEl) numEl.addEventListener("input", sync);
+        if (popInputEl) popInputEl.addEventListener("input", sync);
+        if (topoEl) topoEl.addEventListener("change", sync);
+        sync();
+      }
+      wireIslandFormControls("new-room", newRoomPopInput);
+      wireIslandFormControls("empty", emptyPopInput);
 
       chatForm.addEventListener("submit", (e) => {
         e.preventDefault();

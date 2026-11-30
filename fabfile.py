@@ -198,6 +198,7 @@ def _render_runtime_env_dict(cfg: DeployConfig) -> dict[str, str]:
         "MUMMY_ELITE_FRAC": cfg.elite_frac,
         "MUMMY_CROSSOVER_RATE": cfg.crossover_rate,
         "MUMMY_BROOD_SIZE": str(cfg.brood_size),
+        "DET_LOBBY_GOAL_ISLANDS": os.getenv("DET_LOBBY_GOAL_ISLANDS", "Butterfly:4").strip() or "Butterfly:4",
     }
     _pass_prefixes = (
         "DET_CONFIG_FILE",
@@ -212,6 +213,14 @@ def _render_runtime_env_dict(cfg: DeployConfig) -> dict[str, str]:
         "DET_ELITE_FRAC_",
         "DET_BROOD_SIZE_",
         "DET_ALLOW_VIDEO_",
+        "DET_NUM_ISLANDS",
+        "DET_MIGRATION_",
+        "DET_MIGRANT_",
+        "DET_SHARD_",
+        "DET_TARGET_RESEARCHERS_",
+        "DET_MAX_HOT_ISLANDS",
+        "DET_ISLAND_",
+        "DET_LOBBY_GOAL_ISLANDS",
     )
     for key, val in sorted(os.environ.items()):
         if key.startswith(_pass_prefixes) and val.strip():
@@ -674,7 +683,7 @@ def deploy(c, force_deps: bool = False):
         "else",
         '  echo "deps: cached (cpu)"',
         "fi",
-        f"want_nim=$(sha256sum direct_evolution_together/mummy_ws.nim | awk '{{print $1}}')-py{py_tag}",
+        f"want_nim=$(cat direct_evolution_together/mummy_ws.nim direct_evolution_together/config.nims | sha256sum | awk '{{print $1}}')-py{py_tag}",
         f'have_nim=$(cat {shlex.quote(nim_hash_file)} 2>/dev/null || true)',
         f'built_so=$(cat {shlex.quote(nim_so_file)} 2>/dev/null || true)',
         'if [ "$want_nim" != "$have_nim" ] || [ -z "$built_so" ] || [ ! -f "$built_so" ]; then',
@@ -690,11 +699,13 @@ def deploy(c, force_deps: bool = False):
         'have_mig=$(cat "$mig_hash_file" 2>/dev/null || true)',
         f'if [ "$want_mig" != "$have_mig" ] || [ ! -f {shlex.quote(cfg.data_dir + "/db.sqlite3")} ]; then',
         f"  set -a && . {shlex.quote(cfg.env_file)} && set +a",
-        "  .venv/bin/python manage.py migrate --noinput",
+        "  DET_START_WS=0 .venv/bin/python manage.py migrate --noinput",
         '  printf "%s" "$want_mig" > "$mig_hash_file"',
         "else",
         '  echo "migrations: cached"',
         "fi",
+        f"set -a && . {shlex.quote(cfg.env_file)} && set +a",
+        "DET_START_WS=0 .venv/bin/python manage.py split_goal_islands --from-env",
         f".venv/bin/python -m direct_evolution_together.public_assets {shlex.quote(cfg.assets_dir)}",
         _bash_supervisor_setup_snippet(cfg),
         _bash_nginx_snippet(cfg),

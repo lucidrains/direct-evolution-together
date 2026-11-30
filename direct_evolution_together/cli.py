@@ -146,6 +146,71 @@ def main() -> None:
         help="Offspring brood size per bred slot for Tackett & Carmi (1994) brood selection (1-8, default: 1 = off)",
     )
     parser.add_argument(
+        "--num-islands",
+        type=int,
+        default=int(os.getenv("DET_NUM_ISLANDS", "1")),
+        help="Default island count for parameter-less diversity archipelagos (1-1024, default: 1)",
+    )
+    parser.add_argument(
+        "--migration-interval",
+        type=int,
+        default=int(os.getenv("DET_MIGRATION_INTERVAL", "5")),
+        help="Generations between migrations on each island (0=isolated, default: 5)",
+    )
+    parser.add_argument(
+        "--migration-count",
+        type=int,
+        default=int(os.getenv("DET_MIGRATION_COUNT", "2")),
+        help="Number of migrants emitted per migration event (0-256, default: 2)",
+    )
+    parser.add_argument(
+        "--migrant-selection",
+        default=os.getenv("DET_MIGRANT_SELECTION", "elites"),
+        help="How emigrants are chosen: elites|fuss|tournament|random|diverse (default: elites)",
+    )
+    parser.add_argument(
+        "--migrant-replacement",
+        default=os.getenv("DET_MIGRANT_REPLACEMENT", "replace_worst"),
+        help="How immigrants integrate: replace_worst|replace_random|swap_non_elite|crossover_inject (default: replace_worst)",
+    )
+    parser.add_argument(
+        "--migration-topology",
+        default=os.getenv("DET_MIGRATION_TOPOLOGY", "ring_cw"),
+        help="Migration graph topology: ring_cw|ring_ccw|ring_bidirectional|torus_2d|hypercube|star_hub|star_out|star_in|chain|chain_reverse|random|all_to_all|custom",
+    )
+    parser.add_argument(
+        "--migration-direction",
+        default=os.getenv("DET_MIGRATION_DIRECTION", "forward"),
+        help="Directed edge orientation modifier: forward|reverse|bidirectional (default: forward)",
+    )
+    parser.add_argument(
+        "--migration-edges",
+        default=os.getenv("DET_MIGRATION_EDGES", ""),
+        help="Custom directed migration edges when topology=custom (e.g. '0->1,1->2,2->0')",
+    )
+    parser.add_argument(
+        "--migration-mode",
+        default=os.getenv("DET_MIGRATION_MODE", "async"),
+        help="Migration delivery mode: async|sync_epoch (default: async)",
+    )
+    parser.add_argument(
+        "--shard-strategy",
+        default=os.getenv("DET_SHARD_STRATEGY", "least_loaded"),
+        help="Researcher sharding strategy across islands: least_loaded|pack_to_cap|lagging_first|round_robin|consistent_hash",
+    )
+    parser.add_argument(
+        "--target-researchers-per-island",
+        type=int,
+        default=int(os.getenv("DET_TARGET_RESEARCHERS_PER_ISLAND", "1")),
+        help="Target researchers per island for pack_to_cap sharding (1-64, default: 1)",
+    )
+    parser.add_argument(
+        "--max-hot-islands",
+        type=int,
+        default=int(os.getenv("DET_MAX_HOT_ISLANDS", "64")),
+        help="Max concurrent islands held hot in RAM before cold LRU eviction to SQLite (1-1024, default: 64)",
+    )
+    parser.add_argument(
         "--large-pop",
         action="store_true",
         default=os.getenv("DET_LARGE_POP", "0") == "1",
@@ -237,6 +302,18 @@ def main() -> None:
     os.environ["MUMMY_ELITE_FRAC"] = f"{elite_frac:.2f}"
     os.environ["MUMMY_CROSSOVER_RATE"] = f"{crossover_rate:.2f}"
     os.environ["MUMMY_BROOD_SIZE"] = str(brood_size)
+    os.environ["DET_NUM_ISLANDS"] = str(max(1, min(1024, int(args.num_islands))))
+    os.environ["DET_MIGRATION_INTERVAL"] = str(max(0, min(1000, int(args.migration_interval))))
+    os.environ["DET_MIGRATION_COUNT"] = str(max(0, min(256, int(args.migration_count))))
+    os.environ["DET_MIGRANT_SELECTION"] = str(args.migrant_selection).strip().lower()
+    os.environ["DET_MIGRANT_REPLACEMENT"] = str(args.migrant_replacement).strip().lower()
+    os.environ["DET_MIGRATION_TOPOLOGY"] = str(args.migration_topology).strip().lower()
+    os.environ["DET_MIGRATION_DIRECTION"] = str(args.migration_direction).strip().lower()
+    os.environ["DET_MIGRATION_EDGES"] = str(args.migration_edges).strip()
+    os.environ["DET_MIGRATION_MODE"] = str(args.migration_mode).strip().lower()
+    os.environ["DET_SHARD_STRATEGY"] = str(args.shard_strategy).strip().lower()
+    os.environ["DET_TARGET_RESEARCHERS_PER_ISLAND"] = str(max(1, min(64, int(args.target_researchers_per_island))))
+    os.environ["DET_MAX_HOT_ISLANDS"] = str(max(1, min(1024, int(args.max_hot_islands))))
     if args.large_pop:
         os.environ["DET_LARGE_POP"] = "1"
     if args.admin_password:
@@ -301,6 +378,9 @@ def main() -> None:
                 brood_size=brood_size,
                 admin_password=det_settings.ADMIN_PASSWORD,
                 evolve_token=det_settings.EVOLVE_NOW_TOKEN,
+                island_config=det_settings.DEFAULT_ISLAND_CONFIG,
+                max_hot_islands=det_settings.MAX_HOT_ISLANDS,
+                island_idle_evict_ms=det_settings.ISLAND_IDLE_EVICT_MS,
             )
         if not args.no_browser:
             open_browser_when_ready(args.host, args.port)

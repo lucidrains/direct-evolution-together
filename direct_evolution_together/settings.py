@@ -147,6 +147,35 @@ MUTATION_SIGMA = max(0.05, min(1.0, float(os.getenv("MUMMY_MUT_SIGMA", "0.30")))
 ELITE_FRAC = max(0.0, min(0.5, float(os.getenv("MUMMY_ELITE_FRAC", "0.20"))))
 CROSSOVER_RATE = max(0.0, min(1.0, float(os.getenv("MUMMY_CROSSOVER_RATE", "0.75"))))
 BROOD_SIZE = max(1, min(8, int(os.getenv("MUMMY_BROOD_SIZE", "1"))))
+NUM_ISLANDS = max(1, min(1024, int(os.getenv("DET_NUM_ISLANDS", "1"))))
+MIGRATION_INTERVAL = max(0, min(1000, int(os.getenv("DET_MIGRATION_INTERVAL", "5"))))
+MIGRATION_COUNT = max(0, min(256, int(os.getenv("DET_MIGRATION_COUNT", "2"))))
+MIGRATION_FRAC = max(0.0, min(0.5, float(os.getenv("DET_MIGRATION_FRAC", "0.0"))))
+MIGRANT_SELECTION = os.getenv("DET_MIGRANT_SELECTION", "elites").strip().lower()
+MIGRANT_REPLACEMENT = os.getenv("DET_MIGRANT_REPLACEMENT", "replace_worst").strip().lower()
+MIGRATION_TOPOLOGY = os.getenv("DET_MIGRATION_TOPOLOGY", "ring_cw").strip().lower()
+MIGRATION_DIRECTION = os.getenv("DET_MIGRATION_DIRECTION", "forward").strip().lower()
+MIGRATION_EDGES = os.getenv("DET_MIGRATION_EDGES", "").strip()
+MIGRATION_MODE = os.getenv("DET_MIGRATION_MODE", "async").strip().lower()
+SHARD_STRATEGY = os.getenv("DET_SHARD_STRATEGY", "least_loaded").strip().lower()
+TARGET_RESEARCHERS_PER_ISLAND = max(1, min(64, int(os.getenv("DET_TARGET_RESEARCHERS_PER_ISLAND", "1"))))
+MAX_HOT_ISLANDS = max(1, min(1024, int(os.getenv("DET_MAX_HOT_ISLANDS", "64"))))
+ISLAND_IDLE_EVICT_MS = max(0, int(os.getenv("DET_ISLAND_IDLE_EVICT_MS", "300000")))
+LOBBY_GOAL_ISLANDS = os.getenv("DET_LOBBY_GOAL_ISLANDS", "").strip()
+DEFAULT_ISLAND_CONFIG = {
+    "num_islands": NUM_ISLANDS,
+    "migration_interval": MIGRATION_INTERVAL,
+    "migration_count": MIGRATION_COUNT,
+    "migration_frac": MIGRATION_FRAC,
+    "migrant_selection": MIGRANT_SELECTION,
+    "migrant_replacement": MIGRANT_REPLACEMENT,
+    "migration_topology": MIGRATION_TOPOLOGY,
+    "migration_direction": MIGRATION_DIRECTION,
+    "migration_edges": MIGRATION_EDGES,
+    "migration_mode": MIGRATION_MODE,
+    "shard_strategy": SHARD_STRATEGY,
+    "target_researchers_per_island": TARGET_RESEARCHERS_PER_ISLAND,
+}
 ADMIN_PASSWORD = os.getenv("DET_ADMIN_PASSWORD", "")
 EVOLVE_NOW_LOCAL = os.getenv("DET_EVOLVE_NOW", "0") == "1"
 EVOLVE_NOW_SECRET = os.getenv("DET_EVOLVE_SECRET", "").strip()

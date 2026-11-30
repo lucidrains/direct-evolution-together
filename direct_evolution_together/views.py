@@ -10,6 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 import secrets
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -80,7 +81,21 @@ from direct_evolution_together.environments import (
     rollout_control_episode,
     sanitize_task_env_params,
 )
-from direct_evolution_together.models import ExternalEvalResult, Room, RoomEvolutionState
+from direct_evolution_together.islands import (
+    MAX_ISLANDS,
+    IslandConfig,
+    create_island_population,
+    get_island_options_payload,
+    resolve_migration_sources,
+    resolve_migration_targets,
+)
+from direct_evolution_together.models import (
+    ExternalEvalResult,
+    IslandMigrationPacket,
+    IslandState,
+    Room,
+    RoomEvolutionState,
+)
 from direct_evolution_together.populora_engine import (
     MAX_POPULORA_CHECKPOINT_BYTES,
     create_populora_population,
@@ -187,6 +202,7 @@ def index(
     *,
     initial_goal_override: str = "",
     initial_ind_override: str = "",
+    initial_island_override: int | None = None,
 ) -> HttpResponse:
     """Serve the minimal collaborative evolution and chat page."""
     if not room or len(room) > 64:
@@ -236,6 +252,18 @@ def index(
     initial_brood_size = _parse_clamped_int_param(
         request.GET.get("brood_size"), default_brood, 1, 8
     )
+    raw_init_island = (
+        str(initial_island_override)
+        if initial_island_override is not None
+        else request.GET.get("island", "").strip()
+    )
+    initial_island = (
+        str(max(0, min(MAX_ISLANDS - 1, int(raw_init_island))))
+        if raw_init_island.isdigit()
+        else ""
+    )
+    default_ic = IslandConfig.from_mapping(getattr(settings, "DEFAULT_ISLAND_CONFIG", {}))
+    initial_island_cfg = IslandConfig.from_mapping(request.GET, fallback=default_ic)
     base_path = _resolve_base_path(request)
     ws_via_proxy = bool(getattr(settings, "WS_VIA_PROXY", False) or base_path)
     can_evolve_now = _resolve_evolve_now_access(request)
@@ -283,6 +311,9 @@ def index(
             "initial_elite_frac": f"{initial_elite_frac:.2f}",
             "initial_crossover_rate": f"{initial_crossover_rate:.2f}",
             "initial_brood_size": initial_brood_size,
+            "initial_island": initial_island,
+            "initial_island_config": initial_island_cfg.to_dict(),
+            "island_options": get_island_options_payload(),
             "mujoco_wasm_url": mujoco_wasm_url,
             "task_specs": get_lean_task_specs_payload(),
             "crowd_config": {
@@ -706,7 +737,11 @@ def api_create_room(request: HttpRequest) -> JsonResponse:
         if (raw_brood is not None and str(raw_brood).strip() != "")
         else default_brood
     )
-    if uploaded_files or task != "image" or brood_size_val > 1:
+    default_ic = IslandConfig.from_mapping(getattr(settings, "DEFAULT_ISLAND_CONFIG", {}))
+    nested_ic = IslandConfig.coerce(payload.get("island_config"), fallback=default_ic)
+    island_cfg = IslandConfig.from_mapping(dict(payload), fallback=nested_ic)
+
+    if uploaded_files or task != "image" or brood_size_val > 1 or island_cfg.enabled:
         if uploaded_files:
             if task_spec.genome_kind == "populora" and task_spec.policy_spec is not None:
                 try:
@@ -753,7 +788,8 @@ def api_create_room(request: HttpRequest) -> JsonResponse:
                     return JsonResponse({"error": str(exc)}, status=400)
                 seeded_count = len(seed_genomes)
         else:
-            genomes = create_task_population(task, pop_size)
+            # For archipelagos without uploaded strains, Island 0 is generated lazily with room-derived seed below
+            genomes = [] if island_cfg.enabled else create_task_population(task, pop_size)
             seeded_count = 0
 
         default_elite = default_elite_for_task(task, settings.ELITE_FRAC)
@@ -787,6 +823,7 @@ def api_create_room(request: HttpRequest) -> JsonResponse:
                 payload.get("crossover_rate"), settings.CROSSOVER_RATE, 0.0, 1.0
             ),
             "brood_size": brood_size_val,
+            "island_config": island_cfg,
         }
 
     enable_worker = task == "external" or str(payload.get("enable_worker") or "").lower() in ("1", "true", "yes")
@@ -820,9 +857,20 @@ def api_create_room(request: HttpRequest) -> JsonResponse:
             if raw_auto_ev is not None and str(raw_auto_ev).strip() != ""
             else None
         )
+        ic_meta: IslandConfig = seeded_meta["island_config"]
+        island0_json = ""
+        if ic_meta.enabled:
+            # Never materialize all K islands upfront — seed Island 0 lazily in O(P)
+            island0_genomes = seeded_meta["genomes"] or create_island_population(
+                task, pop_size, room=room.slug, goal=goal_name, island_id=0
+            )
+            island0_doc = ws_bridge.build_island_state_doc(island0_genomes, task=task, generation=0)
+            island0_json = json.dumps(island0_doc, separators=(",", ":"))
+            ws_bridge.persist_island_state_row(room.slug, goal_name, 0, island0_doc, state_json=island0_json)
+
         state_json = ws_bridge.build_room_state_json(
             goal_name,
-            seeded_meta["genomes"],
+            [] if ic_meta.enabled else seeded_meta["genomes"],
             task=task,
             env_params=clean_env_params,
             min_votes=seeded_meta["min_votes"],
@@ -832,13 +880,15 @@ def api_create_room(request: HttpRequest) -> JsonResponse:
             crossover_rate=seeded_meta["crossover_rate"],
             brood_size=seeded_meta["brood_size"],
             auto_evolve=auto_ev_opt,
+            island_config=ic_meta if ic_meta.enabled else None,
+            island_pop_size=pop_size if ic_meta.enabled else None,
         )
-        RoomEvolutionState.objects.update_or_create(
-            room=room.slug,
-            defaults={"state_json": state_json},
-        )
+        RoomEvolutionState.objects.update_or_create(room=room.slug, defaults={"state_json": state_json})
         if ws_bridge.is_running():
             mummy_ws.restore_room_state(room.slug, state_json)
+            if ic_meta.enabled:
+                ws_bridge.restore_room_island_summaries(room.slug)
+                mummy_ws.apply_island_loaded(room.slug, goal_name, 0, island0_json, 0, False)
         resp_data.update(
             {
                 "seeded": seeded_meta["seeded"],
@@ -846,6 +896,14 @@ def api_create_room(request: HttpRequest) -> JsonResponse:
                 "goal": goal_name,
             }
         )
+        if ic_meta.enabled:
+            resp_data.update(
+                {
+                    "num_islands": ic_meta.num_islands,
+                    "island_config": ic_meta.to_dict(),
+                    "total_population_size": pop_size * ic_meta.num_islands,
+                }
+            )
         if clean_env_params:
             resp_data["env_params"] = clean_env_params
 
@@ -1133,14 +1191,18 @@ class _GoalIndex:
 
 
 _GOAL_INDEX_LOCK = threading.Lock()
-_GOAL_INDEX_CACHE: dict[tuple[str, str, int, int, str], _GoalIndex] = {}
+_GOAL_INDEX_CACHE: dict[tuple[str, str, int, int, int, str], _GoalIndex] = {}
 
 
-def _invalidate_goal_index_cache(room: str, goal: str = "") -> None:
+def _invalidate_goal_index_cache(room: str, goal: str = "", island_id: int | None = None) -> None:
     clean_goal = (goal or "").strip()
     match_all = not clean_goal or clean_goal == "*"
     with _GOAL_INDEX_LOCK:
-        for k in [k for k in _GOAL_INDEX_CACHE if k[0] == room and (match_all or k[1] == clean_goal)]:
+        for k in [
+            k
+            for k in _GOAL_INDEX_CACHE
+            if k[0] == room and (match_all or k[1] == clean_goal) and (island_id is None or k[2] == int(island_id))
+        ]:
             _GOAL_INDEX_CACHE.pop(k, None)
 
 
@@ -1149,22 +1211,74 @@ def _goal_from_snap(snap: dict | None, goal: str = "") -> dict | None:
     return next((g for g in goals if isinstance(g, dict) and (not goal or g.get("name") == goal)), None)
 
 
+def _parse_optional_island_id(raw: object) -> int | None:
+    if raw is None:
+        return None
+    s = str(raw).strip().lower()
+    if not s or s == "auto":
+        return None
+    try:
+        return max(0, min(MAX_ISLANDS - 1, int(s)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _ensure_island_hot(room: str, goal: str, island_id: int, *, timeout_sec: float = 3.0) -> bool:
+    """Ensure ``island_id`` is materialized & hot in Mummy (waking cold islands on demand)."""
+    if not ws_bridge.is_running():
+        return True
+    if mummy_ws.request_island_load(room, goal, int(island_id)):
+        return True
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        ws_bridge.flush_evo_jobs()
+        if mummy_ws.request_island_load(room, goal, int(island_id)):
+            return True
+        time.sleep(0.01)
+    return bool(mummy_ws.request_island_load(room, goal, int(island_id)))
+
+
+def _resolve_crowd_island(room: str, goal: str, raw_island: object) -> int:
+    req = _parse_optional_island_id(raw_island)
+    if ws_bridge.is_running():
+        chosen = int(mummy_ws.pick_crowd_work_island(room, goal, -1 if req is None else req))
+        _ensure_island_hot(room, goal, chosen)
+        return chosen
+    configured = _configured_admin_password()
+    if configured:
+        status, text = _ws_internal_request(
+            "POST",
+            "/internal/pick-crowd-island",
+            configured,
+            {"room": room, "goal": goal, "island_id": -1 if req is None else req},
+            timeout=2.0,
+        )
+        if status == 200 and text:
+            try:
+                return max(0, int(json.loads(text).get("island_id", 0)))
+            except Exception:
+                pass
+    return 0 if req is None else req
+
+
 def _fetch_room_snapshot(
     room: str,
     goal: str = "",
     *,
     stubs_only: bool = False,
     head_only: bool = False,
+    island_id: int = 0,
 ) -> dict | None:
     clean_goal = (goal or "").strip()
+    eff_iid = max(0, int(island_id))
     if ws_bridge.is_running():
         if head_only:
-            raw = mummy_ws.get_room_goal_head_json(room, clean_goal)
+            raw = mummy_ws.get_room_island_head_json(room, clean_goal, eff_iid)
         elif stubs_only:
-            raw = mummy_ws.get_room_goal_stubs_json(room, clean_goal)
+            raw = mummy_ws.get_room_island_stubs_json(room, clean_goal, eff_iid)
         else:
             raw = (
-                mummy_ws.get_room_goal_snapshot_json(room, clean_goal)
+                mummy_ws.get_room_island_snapshot_json(room, clean_goal, eff_iid)
                 if clean_goal
                 else mummy_ws.get_room_snapshot_json(room)
             )
@@ -1178,6 +1292,8 @@ def _fetch_room_snapshot(
             qparts.append("stubs=1")
         if head_only:
             qparts.append("head=1")
+        if eff_iid > 0:
+            qparts.append(f"island={eff_iid}")
         qs = f"?{'&'.join(qparts)}" if qparts else ""
         status, text = _ws_internal_request(
             "GET",
@@ -1191,6 +1307,32 @@ def _fetch_room_snapshot(
         try:
             parsed = json.loads(row.state_json)
             if isinstance(parsed, dict):
+                # Merge cold IslandState row if an archipelago goal has empty genomes in RoomEvolutionState
+                for g in parsed.get("goals") or []:
+                    if not isinstance(g, dict):
+                        continue
+                    g_name = str(g.get("name") or "")
+                    if clean_goal and g_name != clean_goal:
+                        continue
+                    ic_raw = g.get("island_config") or (g.get("params") or {}).get("island_config") or {}
+                    num_isl = int(ic_raw.get("num_islands", 1) or 1) if isinstance(ic_raw, dict) else 1
+                    if num_isl > 1:
+                        irow = IslandState.objects.filter(room=room, goal=g_name, island_id=eff_iid).first()
+                        if irow is not None:
+                            g["island_id"] = eff_iid
+                            g["num_islands"] = num_isl
+                            g["generation"] = irow.generation
+                            g["phase"] = irow.phase
+                            g["sim_completed"] = irow.sim_completed
+                            g["population_size"] = irow.population_size
+                            g["head_uuid"] = irow.head_uuid
+                            if not head_only:
+                                try:
+                                    idoc = json.loads(irow.state_json)
+                                    if isinstance(idoc, dict) and isinstance(idoc.get("genomes"), list):
+                                        g["genomes"] = idoc["genomes"]
+                                except ValueError:
+                                    pass
                 return parsed
         except ValueError:
             pass
@@ -1201,11 +1343,13 @@ def _get_cached_goal_index(
     room: str,
     target_head: dict,
     *,
+    island_id: int | None = None,
     hash_length: int = 20,
-    max_cache_entries: int = 128,
+    max_cache_entries: int = 512,
 ) -> _GoalIndex:
-    """Return cached `_GoalIndex` for `(room, goal, generation)`, parsing stubs once per generation."""
+    """Return cached `_GoalIndex` for `(room, goal, island_id, generation)`, parsing stubs once per generation."""
     goal_name = str(target_head.get("name") or "")
+    eff_iid = max(0, int(target_head.get("island_id", 0) if island_id is None else island_id))
     generation = int(target_head.get("generation", 0))
     head_genomes = target_head.get("genomes")
     has_inline = isinstance(head_genomes, list) and len(head_genomes) > 0
@@ -1214,7 +1358,7 @@ def _get_cached_goal_index(
         target_head.get("head_uuid")
         or ((head_genomes[0].get("uuid") if isinstance(head_genomes[0], dict) else "") if has_inline else "")
     )
-    cache_key = (room, goal_name, generation, pop_size, head_uuid)
+    cache_key = (room, goal_name, eff_iid, generation, pop_size, head_uuid)
     if head_uuid:
         with _GOAL_INDEX_LOCK:
             if (hit := _GOAL_INDEX_CACHE.get(cache_key)) is not None:
@@ -1223,7 +1367,9 @@ def _get_cached_goal_index(
     if has_inline:
         raw_genomes = [g for g in head_genomes if isinstance(g, dict)]
     else:
-        stub_goal = _goal_from_snap(_fetch_room_snapshot(room, goal_name, stubs_only=True), goal_name)
+        stub_goal = _goal_from_snap(
+            _fetch_room_snapshot(room, goal_name, stubs_only=True, island_id=eff_iid), goal_name
+        )
         raw_genomes = [g for g in ((stub_goal or {}).get("genomes") or []) if isinstance(g, dict)]
 
     stubs: list[dict] = []
@@ -1249,7 +1395,7 @@ def _get_cached_goal_index(
         with _GOAL_INDEX_LOCK:
             if len(_GOAL_INDEX_CACHE) > max_cache_entries:
                 _GOAL_INDEX_CACHE.pop(next(iter(_GOAL_INDEX_CACHE)), None)
-            _GOAL_INDEX_CACHE[(room, goal_name, generation, len(stubs), str(resolved_head_uuid))] = entry
+            _GOAL_INDEX_CACHE[(room, goal_name, eff_iid, generation, len(stubs), str(resolved_head_uuid))] = entry
     return entry
 
 
@@ -1264,12 +1410,22 @@ def _parse_slice_response(raw: str) -> dict[int, dict] | None:
     }
 
 
-def _fetch_room_goal_slice(room: str, goal: str, generation: int, indices: list[int]) -> dict[int, dict]:
-    """Fetch full genome dicts ONLY for `indices` in O(len(indices)) without reparsing all P genomes."""
+def _fetch_room_goal_slice(
+    room: str,
+    goal: str,
+    generation: int,
+    indices: list[int],
+    *,
+    island_id: int = 0,
+) -> dict[int, dict]:
+    """Fetch full genome dicts ONLY for `indices` on `island_id` in O(len(indices))."""
     if not indices:
         return {}
+    eff_iid = max(0, int(island_id))
     if ws_bridge.is_running():
-        hit = _parse_slice_response(mummy_ws.get_room_goal_slice_json(room, goal, int(generation), json.dumps(indices)))
+        hit = _parse_slice_response(
+            mummy_ws.get_room_island_slice_json(room, goal, eff_iid, int(generation), json.dumps(indices))
+        )
         if hit is not None:
             return hit
     if configured := _configured_admin_password():
@@ -1277,20 +1433,30 @@ def _fetch_room_goal_slice(room: str, goal: str, generation: int, indices: list[
             "POST",
             "/internal/room-slice",
             configured,
-            {"room": room, "goal": goal, "generation": int(generation), "indices": indices},
+            {"room": room, "goal": goal, "island_id": eff_iid, "generation": int(generation), "indices": indices},
         )
         if status == 200 and text and (hit := _parse_slice_response(text)) is not None:
             return hit
-    g_obj = _goal_from_snap(_fetch_room_snapshot(room, goal), goal)
+    g_obj = _goal_from_snap(_fetch_room_snapshot(room, goal, island_id=eff_iid), goal)
     if g_obj is None or int(g_obj.get("generation", -1)) != int(generation):
         return {}
     all_g = g_obj.get("genomes") or []
     return {idx: all_g[idx] for idx in indices if 0 <= idx < len(all_g) and isinstance(all_g[idx], dict)}
 
 
-def _get_live_room_peer_count(room: str, *, timeout_sec: float = 1.5) -> int | None:
-    """Return active WS peer count in `room` when WS server is active, else None."""
+def _get_live_room_peer_count(
+    room: str,
+    *,
+    goal: str = "",
+    island_id: int | None = None,
+    timeout_sec: float = 1.5,
+) -> int | None:
+    """Return active WS peer count in `room` (or on `(goal, island_id)`) when WS server is active."""
     if ws_bridge.is_running():
+        if goal and island_id is not None:
+            cnt = int(mummy_ws.get_island_peer_count(room, goal, int(island_id)))
+            if cnt >= 1:
+                return cnt
         cnt = int(mummy_ws.get_room_peer_count(room))
         return cnt if cnt >= 1 else None
     configured = _configured_admin_password()
@@ -1316,10 +1482,14 @@ def _notify_goal_sim_progress(
     generation: int,
     verified_count: int,
     *,
+    island_id: int = 0,
     timeout_sec: float = 1.5,
 ) -> str:
+    eff_iid = max(0, int(island_id))
     if ws_bridge.is_running():
-        return str(mummy_ws.notify_goal_sim_progress(room, goal_name, int(generation), int(verified_count)))
+        return str(
+            mummy_ws.notify_island_sim_progress(room, goal_name, eff_iid, int(generation), int(verified_count))
+        )
     configured = _configured_admin_password()
     if configured:
         status, text = _ws_internal_request(
@@ -1329,6 +1499,7 @@ def _notify_goal_sim_progress(
             {
                 "room": room,
                 "goal": goal_name,
+                "island_id": eff_iid,
                 "generation": int(generation),
                 "verified_count": int(verified_count),
             },
@@ -1347,19 +1518,23 @@ def _sync_goal_sim_phase(
     goal_name: str,
     generation: int,
     *,
+    island_id: int = 0,
     goal_index: _GoalIndex | None = None,
 ) -> tuple[int, str]:
-    """Count verified genomes belonging to the active goal population and advance phase if ready."""
+    """Count verified genomes belonging to the active goal/island population and advance phase if ready."""
+    eff_iid = max(0, int(island_id))
     if goal_index is None:
-        target = _goal_from_snap(_fetch_room_snapshot(room, goal_name, head_only=True), goal_name)
+        target = _goal_from_snap(
+            _fetch_room_snapshot(room, goal_name, head_only=True, island_id=eff_iid), goal_name
+        )
         if target is None or int(target.get("generation", -1)) != int(generation):
             return 0, ""
-        goal_index = _get_cached_goal_index(room, target)
+        goal_index = _get_cached_goal_index(room, target, island_id=eff_iid)
     if not goal_index.hashes:
         return 0, ""
-    verified_hashes, _ = get_cached_gen_eval_state(room, goal_name, generation)
+    verified_hashes, _ = get_cached_gen_eval_state(room, goal_name, generation, island_id=eff_iid)
     verified_in_pop = count_verified_population(verified_hashes, goal_index.hashes, goal_index.hash_set)
-    phase = _notify_goal_sim_progress(room, goal_name, generation, verified_in_pop)
+    phase = _notify_goal_sim_progress(room, goal_name, generation, verified_in_pop, island_id=eff_iid)
     return verified_in_pop, phase
 
 
@@ -1368,19 +1543,21 @@ def _broadcast_room_event(
     payload: dict,
     *,
     goal: str = "",
+    island_id: int = 0,
     timeout_sec: float = 1.5,
 ) -> None:
     clean_goal = (goal or "").strip()
+    eff_iid = max(0, int(island_id))
     if ws_bridge.is_running():
         raw_payload = json.dumps(payload, separators=(",", ":"))
         if clean_goal:
-            mummy_ws.broadcast_goal_payload(room, clean_goal, raw_payload)
+            mummy_ws.broadcast_island_payload(room, clean_goal, eff_iid, raw_payload)
         else:
             mummy_ws.broadcast_room_payload(room, raw_payload)
         return
     configured = _configured_admin_password()
     if configured:
-        body: dict[str, object] = {"room": room, "payload": payload}
+        body: dict[str, object] = {"room": room, "payload": payload, "island_id": eff_iid}
         if clean_goal:
             body["goal"] = clean_goal
         _ws_internal_request(
@@ -1394,28 +1571,37 @@ def _broadcast_room_event(
 
 @require_GET
 def api_worker_jobs(request: HttpRequest, room: str) -> JsonResponse:
-    """Return unevaluated CPPN genomes in `room` for an authenticated researcher worker script."""
+    """Return unevaluated CPPN/PopuLoRA genomes in `room` for an authenticated researcher worker script."""
     room_obj = Room.objects.filter(slug=room).first()
     if not _verify_worker_token(request, room_obj):
         return JsonResponse({"ok": False, "error": "Invalid or missing worker token."}, status=403)
 
     req_goal = request.GET.get("goal", "").strip()
-    snapshot = _fetch_room_snapshot(room, req_goal)
-    goals = (snapshot or {}).get("goals") or []
-    if not goals:
+    raw_island = request.GET.get("island_id", request.GET.get("island", ""))
+    head_snap = _fetch_room_snapshot(room, req_goal, head_only=True)
+    head_goals = (head_snap or {}).get("goals") or []
+    if not head_goals:
         if req_goal:
             return JsonResponse({"ok": False, "error": f"Goal '{req_goal}' not found."}, status=404)
-        return JsonResponse({"ok": True, "room": room, "goal": None, "generation": 0, "pending": [], "total_count": 0})
-
-    target = next((g for g in goals if g.get("name") == req_goal), None) if req_goal else goals[0]
-    if target is None:
+        return JsonResponse(
+            {"ok": True, "room": room, "goal": None, "island_id": 0, "generation": 0, "pending": [], "total_count": 0}
+        )
+    head_target = next((g for g in head_goals if g.get("name") == req_goal), None) if req_goal else head_goals[0]
+    if head_target is None:
         return JsonResponse({"ok": False, "error": f"Goal '{req_goal}' not found."}, status=404)
+    goal_name = str(head_target.get("name") or "")
+    num_islands = max(1, int(head_target.get("num_islands", 1) or 1))
+    island_id = _resolve_crowd_island(room, goal_name, raw_island) if num_islands > 1 else 0
 
-    goal_name = str(target.get("name") or "")
+    snapshot = _fetch_room_snapshot(room, goal_name, island_id=island_id)
+    target = _goal_from_snap(snapshot, goal_name)
+    if target is None:
+        return JsonResponse({"ok": False, "error": f"Goal '{goal_name}' not found."}, status=404)
+
     generation = int(target.get("generation", 0))
     genomes = target.get("genomes") or []
     done_hashes = set(
-        ExternalEvalResult.objects.filter(room=room, goal=goal_name, generation=generation)
+        ExternalEvalResult.objects.filter(room=room, goal=goal_name, island_id=island_id, generation=generation)
         .values_list("genome_hash", flat=True)
     )
 
@@ -1430,6 +1616,8 @@ def api_worker_jobs(request: HttpRequest, room: str) -> JsonResponse:
             "ok": True,
             "room": room,
             "goal": goal_name,
+            "island_id": island_id,
+            "num_islands": num_islands,
             "task": target.get("task", "external"),
             "generation": generation,
             "total_count": len(genomes),
@@ -1457,6 +1645,7 @@ def api_worker_results(request: HttpRequest, room: str) -> JsonResponse:
         return JsonResponse({"ok": False, "error": "Invalid worker payload."}, status=400)
 
     goal_name = str(payload.get("goal") or "").strip()[:64]
+    island_id = _parse_optional_island_id(payload.get("island_id", payload.get("island"))) or 0
     try:
         generation = int(payload.get("generation", 0))
     except (TypeError, ValueError):
@@ -1471,6 +1660,7 @@ def api_worker_results(request: HttpRequest, room: str) -> JsonResponse:
         generation=generation,
         results=results,
         contributor_id=f"worker:{room}",
+        island_id=island_id,
         authority=True,
     )
     stored_items = outcome["items"]
@@ -1481,36 +1671,180 @@ def api_worker_results(request: HttpRequest, room: str) -> JsonResponse:
             {
                 "type": "worker_eval_updated",
                 "goal": goal_name,
+                "island_id": island_id,
                 "generation": generation,
                 "items": ws_items,
             },
             goal=goal_name,
+            island_id=island_id,
         )
-        _sync_goal_sim_phase(room, goal_name, generation)
-    return JsonResponse({"ok": True, "accepted": len(stored_items)})
+        _sync_goal_sim_phase(room, goal_name, generation, island_id=island_id)
+    return JsonResponse({"ok": True, "accepted": len(stored_items), "island_id": island_id})
 
 
 @require_GET
 def api_config(request: HttpRequest) -> JsonResponse:
-    """Return active centralized environment, execution-lock, and crowd-trust config."""
-    payload: dict[str, object] = {"ok": True, **get_config().to_public_dict()}
+    """Return active centralized environment, execution-lock, island, and crowd-trust config."""
+    payload: dict[str, object] = {
+        "ok": True,
+        **get_config().to_public_dict(),
+        "islands": get_island_options_payload(),
+    }
     if request.GET.get("task_specs", "").strip().lower() in ("1", "true", "yes", "full"):
         payload["task_specs"] = get_task_specs_payload()
     return JsonResponse(payload)
 
 
 @require_GET
+def api_room_islands(request: HttpRequest, room: str) -> JsonResponse:
+    """Paginated archipelago overview, directed topology neighbors, migration log, and scaling stats."""
+    goal_name = request.GET.get("goal", "").strip()[:64]
+    offset = _parse_clamped_int_param(request.GET.get("offset"), 0, 0, MAX_ISLANDS)
+    limit = _parse_clamped_int_param(request.GET.get("limit"), 64, 1, 256)
+    filter_mode = (request.GET.get("filter") or "all").strip().lower()[:16]
+    focus_island = _parse_optional_island_id(request.GET.get("island"))
+    include_migrations = request.GET.get("include_migrations", "1").strip().lower() not in ("0", "false", "no")
+
+    if not goal_name:
+        snap = _fetch_room_snapshot(room, "", head_only=True)
+        first_g = ((snap or {}).get("goals") or [None])[0]
+        if isinstance(first_g, dict):
+            goal_name = str(first_g.get("name") or "")
+    if not goal_name:
+        return JsonResponse({"ok": False, "error": "Goal not found."}, status=404)
+
+    overview: dict | None = None
+    runtime_stats: dict | None = None
+    if ws_bridge.is_running():
+        raw_ov = mummy_ws.get_islands_overview_json(room, goal_name, offset, limit, filter_mode)
+        overview = json.loads(raw_ov) if raw_ov else None
+        raw_st = mummy_ws.get_island_runtime_stats(room, goal_name)
+        runtime_stats = json.loads(raw_st) if raw_st else None
+    else:
+        configured = _configured_admin_password()
+        if configured:
+            qs = urllib.parse.urlencode(
+                {"goal": goal_name, "offset": offset, "limit": limit, "filter": filter_mode}
+            )
+            st_code, text = _ws_internal_request(
+                "GET", f"/internal/room-islands/{urllib.parse.quote(room, safe='')}?{qs}", configured
+            )
+            if st_code == 200 and text:
+                overview = json.loads(text)
+
+    if not isinstance(overview, dict) or not overview.get("goal"):
+        # SQLite fallback when WS server isn't running
+        head_g = _goal_from_snap(_fetch_room_snapshot(room, goal_name, head_only=True), goal_name)
+        if head_g is None:
+            return JsonResponse({"ok": False, "error": f"Goal '{goal_name}' not found."}, status=404)
+        ic_obj = IslandConfig.coerce(
+            head_g.get("island_config") or (head_g.get("params") or {}).get("island_config")
+        )
+        rows_by_id = {
+            r["island_id"]: r
+            for r in IslandState.objects.filter(room=room, goal=goal_name).values(
+                "island_id",
+                "generation",
+                "phase",
+                "sim_completed",
+                "population_size",
+                "best_score",
+                "migrants_sent",
+                "migrants_received",
+            )
+        }
+        island_pop = int(head_g.get("island_pop_size") or head_g.get("population_size") or 30)
+        matched_ids = [
+            iid
+            for iid in range(ic_obj.num_islands)
+            if (
+                filter_mode in ("", "all", "cold")
+                or (filter_mode == "materialized" and iid in rows_by_id)
+                or (filter_mode == "active" and iid in rows_by_id and int(rows_by_id[iid]["generation"]) > 0)
+            )
+        ]
+        items = [
+            {
+                "id": iid,
+                "generation": int(r["generation"]) if r else 0,
+                "phase": str(r["phase"]) if r else "voting",
+                "sim_completed": int(r["sim_completed"]) if r else 0,
+                "population_size": int(r["population_size"]) if r else island_pop,
+                "researchers": 0,
+                "hot": False,
+                "materialized": r is not None,
+                "migrants_sent": int(r["migrants_sent"]) if r else 0,
+                "migrants_received": int(r["migrants_received"]) if r else 0,
+                "pending_immigrants": 0,
+                "best_score": r["best_score"] if r else None,
+            }
+            for iid in matched_ids[offset : offset + limit]
+            for r in (rows_by_id.get(iid),)
+        ]
+        overview = {
+            "goal": goal_name,
+            "num_islands": ic_obj.num_islands,
+            "island_pop_size": island_pop,
+            "total_population_size": ic_obj.num_islands * island_pop,
+            "hot_count": 0,
+            "materialized_count": len(rows_by_id),
+            "total_researchers": 0,
+            "island_config": ic_obj.to_dict(),
+            "offset": offset,
+            "limit": limit,
+            "matched_total": len(matched_ids),
+            "items": items,
+        }
+
+    resp_doc: dict[str, object] = {"ok": True, "room": room, **overview}
+    if runtime_stats and runtime_stats.get("ok"):
+        resp_doc["runtime_stats"] = runtime_stats
+    if focus_island is not None and isinstance(overview.get("island_config"), dict):
+        ic_focus = IslandConfig.from_mapping(overview["island_config"])
+        resp_doc["focus_island"] = {
+            "id": focus_island,
+            "outgoing": resolve_migration_targets(focus_island, ic_focus, max_targets=16),
+            "incoming": resolve_migration_sources(focus_island, ic_focus, max_sources=16),
+        }
+    if include_migrations:
+        pkts = list(
+            IslandMigrationPacket.objects.filter(room=room, goal=goal_name)
+            .order_by("-id")[:20]
+            .values(
+                "id",
+                "src_island",
+                "dst_island",
+                "src_generation",
+                "epoch",
+                "strategy",
+                "topology",
+                "consumed",
+                "consumed_at_gen",
+            )
+        )
+        resp_doc["recent_migrations"] = pkts
+    return JsonResponse(resp_doc)
+
+
+@require_GET
 def api_worker_evals(request: HttpRequest, room: str) -> JsonResponse:
     """Fetch cached researcher worker evaluation badges/posters for a room goal & generation."""
     goal_name = request.GET.get("goal", "").strip()[:64]
+    island_id = _parse_optional_island_id(request.GET.get("island_id", request.GET.get("island"))) or 0
     try:
         generation = int(request.GET.get("generation", "0"))
     except ValueError:
         generation = 0
     if not goal_name:
-        return JsonResponse({"ok": True, "room": room, "goal": "", "generation": generation, "items": []})
-    items = fetch_room_evals(room, goal_name, generation, trusted_only=False, include_traj=False)
-    return JsonResponse({"ok": True, "room": room, "goal": goal_name, "generation": generation, "items": items})
+        return JsonResponse(
+            {"ok": True, "room": room, "goal": "", "island_id": island_id, "generation": generation, "items": []}
+        )
+    items = fetch_room_evals(
+        room, goal_name, generation, island_id=island_id, trusted_only=False, include_traj=False
+    )
+    return JsonResponse(
+        {"ok": True, "room": room, "goal": goal_name, "island_id": island_id, "generation": generation, "items": items}
+    )
 
 
 def _is_goal_sharded(spec: object, pop_size: int) -> bool:
@@ -1535,9 +1869,18 @@ def _format_uuid_hit(
     is_live: bool,
     entry: dict,
     gh: str,
+    island_id: int = 0,
 ) -> dict[str, object]:
     evs = (
-        fetch_room_evals(room_slug, goal_name, entry_gen, trusted_only=False, include_traj=False, genome_hashes=[gh])
+        fetch_room_evals(
+            room_slug,
+            goal_name,
+            entry_gen,
+            island_id=island_id,
+            trusted_only=False,
+            include_traj=False,
+            genome_hashes=[gh],
+        )
         if gh
         else []
     )
@@ -1546,6 +1889,7 @@ def _format_uuid_hit(
         "id": int(entry.get("id", 0) or 0),
         "room": room_slug,
         "goal": goal_name,
+        "island_id": int(island_id),
         "task": task_id,
         "env_params": env_params,
         "generation": entry_gen,
@@ -1566,6 +1910,7 @@ def _search_goals_for_uuid(room_slug: str, goals: list, clean_uuid: str) -> dict
         g_name = str(goal.get("name") or "")
         task_id = normalize_task_id(str(goal.get("task") or "image"))
         gen_num = int(goal.get("generation", 0))
+        iid = max(0, int(goal.get("island_id", 0) or 0))
         env_params = goal.get("env_params") if isinstance(goal.get("env_params"), dict) else {}
 
         for idx, g in enumerate(goal.get("genomes") or []):
@@ -1573,7 +1918,7 @@ def _search_goals_for_uuid(room_slug: str, goals: list, clean_uuid: str) -> dict
                 gh = str(g.get("hash") or genome_content_hash(g, length=20))
                 return _format_uuid_hit(
                     clean_uuid=clean_uuid, room_slug=room_slug, goal_name=g_name, task_id=task_id,
-                    env_params=env_params, entry_gen=gen_num, idx=idx, is_live=True, entry=g, gh=gh,
+                    env_params=env_params, entry_gen=gen_num, idx=idx, is_live=True, entry=g, gh=gh, island_id=iid,
                 )
 
         for node in goal.get("lineage") or []:
@@ -1581,7 +1926,7 @@ def _search_goals_for_uuid(room_slug: str, goals: list, clean_uuid: str) -> dict
                 return _format_uuid_hit(
                     clean_uuid=clean_uuid, room_slug=room_slug, goal_name=g_name, task_id=task_id,
                     env_params=env_params, entry_gen=int(node.get("gen", 0)), idx=None, is_live=False,
-                    entry=node, gh=str(node.get("hash") or ""),
+                    entry=node, gh=str(node.get("hash") or ""), island_id=iid,
                 )
     return None
 
@@ -1606,6 +1951,7 @@ def _pack_uuid_hit_from_raw(raw_hit: dict, clean_uuid: str) -> dict[str, object]
         is_live=bool(raw_hit.get("is_live", False)),
         entry=entry,
         gh=gh,
+        island_id=max(0, int(raw_hit.get("island_id", 0) or 0)),
     )
 
 
@@ -1649,15 +1995,49 @@ def _find_individual_by_uuid(ind_uuid: str, room_hint: str = "") -> dict[str, ob
     db_qs = RoomEvolutionState.objects.all()
     rows = list(db_qs)
     rows.sort(key=lambda r: (0 if (hint and r.room == hint) else (1 if r.room == "lobby" else 2), r.room))
+    room_goal_meta: dict[tuple[str, str], tuple[str, dict]] = {}
     for row in rows:
         try:
             parsed = json.loads(row.state_json)
         except ValueError:
             continue
         if isinstance(parsed, dict):
+            for g in parsed.get("goals") or []:
+                if isinstance(g, dict) and g.get("name"):
+                    room_goal_meta[(row.room, str(g["name"]))] = (
+                        normalize_task_id(str(g.get("task") or "image")),
+                        g.get("env_params") if isinstance(g.get("env_params"), dict) else {},
+                    )
             hit = _search_goals_for_uuid(row.room, parsed.get("goals") or [], clean_uuid)
             if hit is not None:
                 return hit
+
+    # Cold archipelago island lookup (SQLite substring filter avoids scanning non-matching blobs!)
+    i_qs = IslandState.objects.filter(state_json__contains=clean_uuid)
+    if hint:
+        i_rows = list(i_qs.filter(room=hint)[:8]) + list(i_qs.exclude(room=hint)[:8])
+    else:
+        i_rows = list(i_qs[:16])
+    for irow in i_rows:
+        try:
+            idoc = json.loads(irow.state_json)
+        except ValueError:
+            continue
+        if not isinstance(idoc, dict):
+            continue
+        t_id, env_p = room_goal_meta.get((irow.room, irow.goal), ("image", {}))
+        pseudo_goal = {
+            "name": irow.goal,
+            "task": t_id,
+            "env_params": env_p,
+            "generation": irow.generation,
+            "island_id": irow.island_id,
+            "genomes": idoc.get("genomes") or [],
+            "lineage": idoc.get("lineage") or [],
+        }
+        hit = _search_goals_for_uuid(irow.room, [pseudo_goal], clean_uuid)
+        if hit is not None:
+            return hit
     return None
 
 
@@ -1675,11 +2055,13 @@ def individual_permalink(request: HttpRequest, ind_uuid: str, room: str = "") ->
         raise Http404("Individual not found")
     target_room = str(found["room"])
     target_goal = str(found["goal"])
+    target_island = int(found.get("island_id", 0) or 0)
     return index(
         request,
         room=target_room,
         initial_goal_override=target_goal,
         initial_ind_override=str(found["uuid"]),
+        initial_island_override=target_island if target_island > 0 else None,
     )
 
 
@@ -1708,6 +2090,7 @@ def api_crowd_claim(request: HttpRequest, room: str) -> JsonResponse:
             return JsonResponse({"ok": False, "error": "Invalid JSON."}, status=400)
 
     req_goal = str(payload.get("goal") or request.GET.get("goal", "")).strip()[:64]
+    raw_island = payload.get("island_id", payload.get("island", request.GET.get("island_id", request.GET.get("island"))))
     explicit_peer = str(payload.get("peer_id") or request.GET.get("peer_id", "")).strip()
     cid, cid_is_new = _resolve_contributor_id(request, explicit_peer_id=explicit_peer)
 
@@ -1719,6 +2102,8 @@ def api_crowd_claim(request: HttpRequest, room: str) -> JsonResponse:
                 "ok": True,
                 "room": room,
                 "goal": req_goal or None,
+                "island_id": 0,
+                "num_islands": 1,
                 "generation": 0,
                 "shard": [],
                 "total_count": 0,
@@ -1739,6 +2124,14 @@ def api_crowd_claim(request: HttpRequest, room: str) -> JsonResponse:
         return JsonResponse({"ok": False, "error": f"Goal '{req_goal}' not found."}, status=404)
 
     goal_name = str(target.get("name") or "")
+    num_islands = max(1, int(target.get("num_islands", 1) or 1))
+    island_id = 0
+    if num_islands > 1:
+        island_id = _resolve_crowd_island(room, goal_name, raw_island)
+        target = _goal_from_snap(
+            _fetch_room_snapshot(room, goal_name, head_only=True, island_id=island_id), goal_name
+        ) or target
+
     task_id = normalize_task_id(str(target.get("task") or "image"))
     spec = get_task_spec(task_id)
     raw_batch = payload.get("batch_size", request.GET.get("batch_size", spec.crowd_shard_size))
@@ -1747,12 +2140,12 @@ def api_crowd_claim(request: HttpRequest, room: str) -> JsonResponse:
     goal_env_raw = target.get("env_params") if isinstance(target.get("env_params"), dict) else None
     resolved_env = spec.resolve_env_params(goal_env_raw)
 
-    g_index = _get_cached_goal_index(room, target)
+    g_index = _get_cached_goal_index(room, target, island_id=island_id)
     stubs = g_index.stubs
     pop_total = len(stubs)
 
     if is_contributor_quarantined(room, cid):
-        done_set, _ = get_cached_gen_eval_state(room, goal_name, generation)
+        done_set, _ = get_cached_gen_eval_state(room, goal_name, generation, island_id=island_id)
         completed_cnt = count_verified_population(done_set, g_index.hashes, g_index.hash_set)
         chosen_idxs: list[int] = []
     else:
@@ -1762,11 +2155,16 @@ def api_crowd_claim(request: HttpRequest, room: str) -> JsonResponse:
             generation,
             g_index.hashes,
             peer_id=cid,
+            island_id=island_id,
             batch_size=batch_size,
             pop_hash_set=g_index.hash_set,
         )
 
-    slice_map = _fetch_room_goal_slice(room, goal_name, generation, chosen_idxs) if chosen_idxs else {}
+    slice_map = (
+        _fetch_room_goal_slice(room, goal_name, generation, chosen_idxs, island_id=island_id)
+        if chosen_idxs
+        else {}
+    )
     shard = [
         {
             "index": idx,
@@ -1784,6 +2182,8 @@ def api_crowd_claim(request: HttpRequest, room: str) -> JsonResponse:
             "ok": True,
             "room": room,
             "goal": goal_name,
+            "island_id": island_id,
+            "num_islands": num_islands,
             "task": task_id,
             "env_params": resolved_env,
             "generation": generation,
@@ -1813,6 +2213,7 @@ def api_crowd_evals(request: HttpRequest, room: str) -> HttpResponse:
     cfg = get_config().trust
     cid, cid_is_new = _resolve_contributor_id(request)
     goal_name = request.GET.get("goal", "").strip()[:64]
+    island_id = _parse_optional_island_id(request.GET.get("island_id", request.GET.get("island"))) or 0
     try:
         generation = int(request.GET.get("generation", "0"))
     except ValueError:
@@ -1825,9 +2226,11 @@ def api_crowd_evals(request: HttpRequest, room: str) -> HttpResponse:
     rankings: list[dict[str, object]] = []
     sharded = False
     if goal_name:
-        g_obj = _goal_from_snap(_fetch_room_snapshot(room, goal_name, head_only=True), goal_name)
+        g_obj = _goal_from_snap(
+            _fetch_room_snapshot(room, goal_name, head_only=True, island_id=island_id), goal_name
+        )
         if g_obj is not None and int(g_obj.get("generation", -1)) == generation:
-            g_index = _get_cached_goal_index(room, g_obj)
+            g_index = _get_cached_goal_index(room, g_obj, island_id=island_id)
             g_stubs = g_index.stubs
             spec = get_task_spec(str(g_obj.get("task") or "image"))
             sharded = _is_goal_sharded(spec, len(g_stubs))
@@ -1839,6 +2242,7 @@ def api_crowd_evals(request: HttpRequest, room: str) -> HttpResponse:
             room,
             goal_name,
             generation,
+            island_id=island_id,
             trusted_only=trusted_only,
             include_traj=False,
             genome_hashes=pop_hashes,
@@ -1850,12 +2254,13 @@ def api_crowd_evals(request: HttpRequest, room: str) -> HttpResponse:
         eval_map = {str(it["hash"]): it for it in items if isinstance(it, dict) and it.get("hash")}
         rankings = compute_goal_eval_rankings(list(g_stubs), eval_map)
 
-    live_peers = _get_live_room_peer_count(room)
+    live_peers = _get_live_room_peer_count(room, goal=goal_name, island_id=island_id)
     eff_quorum = resolve_effective_quorum(cfg, active_peers=live_peers, sharded=sharded)
     payload_obj = {
         "ok": True,
         "room": room,
         "goal": goal_name,
+        "island_id": island_id,
         "generation": generation,
         "sharded": sharded,
         "quorum": eff_quorum,
@@ -1897,6 +2302,7 @@ def api_crowd_results(request: HttpRequest, room: str) -> JsonResponse:
         return JsonResponse({"ok": False, "error": "Invalid crowd payload."}, status=400)
 
     goal_name = str(payload.get("goal") or "").strip()[:64]
+    island_id = _parse_optional_island_id(payload.get("island_id", payload.get("island"))) or 0
     try:
         generation = int(payload.get("generation", 0))
     except (TypeError, ValueError):
@@ -1908,20 +2314,23 @@ def api_crowd_results(request: HttpRequest, room: str) -> JsonResponse:
     explicit_peer = str(payload.get("peer_id") or "").strip()
     cid, cid_is_new = _resolve_contributor_id(request, explicit_peer_id=explicit_peer)
 
-    goal_obj = _goal_from_snap(_fetch_room_snapshot(room, goal_name, head_only=True), goal_name)
-    g_idx = _get_cached_goal_index(room, goal_obj) if goal_obj is not None else None
+    goal_obj = _goal_from_snap(
+        _fetch_room_snapshot(room, goal_name, head_only=True, island_id=island_id), goal_name
+    )
+    g_idx = _get_cached_goal_index(room, goal_obj, island_id=island_id) if goal_obj is not None else None
     goal_stubs = g_idx.stubs if g_idx is not None else ()
     task_spec = get_task_spec(str((goal_obj or {}).get("task") or "image"))
     pop_total = len(goal_stubs)
     is_sharded = bool(payload.get("sharded")) or _is_goal_sharded(task_spec, pop_total)
 
-    live_peers = _get_live_room_peer_count(room)
+    live_peers = _get_live_room_peer_count(room, goal=goal_name, island_id=island_id)
     outcome = submit_eval_attestations(
         room=room,
         goal=goal_name,
         generation=generation,
         results=results,
         contributor_id=cid,
+        island_id=island_id,
         authority=False,
         active_peers=live_peers,
         sharded=is_sharded,
@@ -1935,17 +2344,21 @@ def api_crowd_results(request: HttpRequest, room: str) -> JsonResponse:
             {
                 "type": "worker_eval_updated",
                 "goal": goal_name,
+                "island_id": island_id,
                 "generation": generation,
                 "items": ws_items,
             },
             goal=goal_name,
+            island_id=island_id,
         )
     active_gen_idx = g_idx if goal_obj is not None and int(goal_obj.get("generation", -1)) == generation else None
-    pop_verified, phase = _sync_goal_sim_phase(room, goal_name, generation, goal_index=active_gen_idx)
+    pop_verified, phase = _sync_goal_sim_phase(
+        room, goal_name, generation, island_id=island_id, goal_index=active_gen_idx
+    )
     include_rankings = payload.get("include_rankings", True) is not False
     rankings: list[dict[str, object]] = []
     if include_rankings and active_gen_idx is not None and goal_stubs:
-        _, cached_eval_map = get_cached_gen_eval_state(room, goal_name, generation)
+        _, cached_eval_map = get_cached_gen_eval_state(room, goal_name, generation, island_id=island_id)
         rankings = compute_goal_eval_rankings(list(goal_stubs), cached_eval_map)
 
     ack_items = [
@@ -1959,6 +2372,7 @@ def api_crowd_results(request: HttpRequest, room: str) -> JsonResponse:
     resp = JsonResponse({
         "ok": True,
         "accepted": len(ack_items),
+        "island_id": island_id,
         "sharded": is_sharded,
         "verified_count": outcome["verified_count"],
         "goal_verified_count": pop_verified,
@@ -2228,7 +2642,11 @@ def _db_room_goal_names(room: str) -> list[str]:
 def _clear_persisted_room_state(room: str, goal: str) -> None:
     if not goal or goal == "*":
         RoomEvolutionState.objects.filter(room=room).delete()
+        IslandState.objects.filter(room=room).delete()
+        IslandMigrationPacket.objects.filter(room=room).delete()
         return
+    IslandState.objects.filter(room=room, goal=goal).delete()
+    IslandMigrationPacket.objects.filter(room=room, goal=goal).delete()
     row = RoomEvolutionState.objects.filter(room=room).first()
     if row is None:
         return
@@ -2293,6 +2711,8 @@ def _perform_admin_reset(room: str, goal: str, configured: str) -> tuple[bool, i
         reset_populora_goal_runtime(room, goal_name)
         reset_goal_shard_state(room, goal_name)
         _invalidate_goal_index_cache(room, goal_name)
+        IslandState.objects.filter(room=room, goal=goal_name).delete()
+        IslandMigrationPacket.objects.filter(room=room, goal=goal_name).delete()
         genomes = create_task_population(task_map.get(goal_name, "image"), int(pop_size))
         r_status, r_err = _apply_goal_reset_dispatch(room, goal_name, genomes, configured)
         if r_status != 200:
@@ -2325,6 +2745,7 @@ def _perform_admin_clear(room: str, goal: str, configured: str) -> tuple[bool, i
                     g_name,
                     task_by_goal.get(g_name, "image"),
                     int(pop_map.get(g_name, cap_by_goal.get(g_name) or settings.POPULATION_SIZE)),
+                    room="lobby",
                 )
                 for g_name in known_goals
             ]

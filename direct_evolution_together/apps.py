@@ -48,4 +48,7 @@ class DirectEvolutionTogetherConfig(AppConfig):
                 brood_size=settings.BROOD_SIZE,
                 admin_password=settings.ADMIN_PASSWORD,
                 evolve_token=settings.EVOLVE_NOW_TOKEN,
+                island_config=settings.DEFAULT_ISLAND_CONFIG,
+                max_hot_islands=settings.MAX_HOT_ISLANDS,
+                island_idle_evict_ms=settings.ISLAND_IDLE_EVICT_MS,
             )

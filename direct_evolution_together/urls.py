@@ -14,6 +14,7 @@ urlpatterns = [
     path("api/individuals/<slug:ind_uuid>/", views.api_individual_detail, name="api_individual_detail"),
     path("api/rooms/", views.api_create_room, name="api_create_room"),
     path("api/rooms/<slug:room>/individuals/<slug:ind_uuid>/", views.api_individual_detail, name="api_room_individual_detail"),
+    path("api/rooms/<slug:room>/islands/", views.api_room_islands, name="api_room_islands"),
     path("api/rooms/<slug:room>/worker/jobs/", views.api_worker_jobs, name="api_worker_jobs"),
     path("api/rooms/<slug:room>/worker/results/", views.api_worker_results, name="api_worker_results"),
     path("api/rooms/<slug:room>/worker/evals/", views.api_worker_evals, name="api_worker_evals"),

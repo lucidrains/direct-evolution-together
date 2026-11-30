@@ -430,6 +430,7 @@ def submit_eval_attestations(
     generation: int,
     results: list[dict],
     contributor_id: str,
+    island_id: int = 0,
     authority: bool = False,
     active_peers: int | None = None,
     sharded: bool = False,
@@ -439,6 +440,7 @@ def submit_eval_attestations(
     retry_backoff_sec: float = 0.02,
 ) -> dict[str, object]:
     trust_cfg = get_config().trust
+    eff_island = max(0, int(island_id))
     eff_quorum = resolve_effective_quorum(trust_cfg, active_peers=active_peers, sharded=sharded)
     stored_items: list[dict] = []
     changed_items: list[dict] = []
@@ -491,6 +493,7 @@ def submit_eval_attestations(
                     for r in ExternalEvalResult.objects.filter(
                         room=room,
                         goal=goal,
+                        island_id=eff_island,
                         generation=generation,
                         genome_hash__in=unique_hashes,
                     )
@@ -529,6 +532,7 @@ def submit_eval_attestations(
                         created = ExternalEvalResult(
                             room=room,
                             goal=goal,
+                            island_id=eff_island,
                             generation=generation,
                             genome_hash=gh,
                             status=status,
@@ -578,7 +582,7 @@ def submit_eval_attestations(
         quarantined = bool(contrib.quarantined)
 
     if stored_items:
-        _record_shard_eval_updates(room, goal, generation, stored_items)
+        _record_shard_eval_updates(room, goal, generation, stored_items, island_id=eff_island)
 
     return {
         "items": stored_items,
@@ -590,8 +594,15 @@ def submit_eval_attestations(
     }
 
 
-def fetch_room_eval_map(room: str, goal: str, generation: int, *, trusted_only: bool = True) -> dict[str, dict]:
-    items = fetch_room_evals(room, goal, generation, trusted_only=trusted_only)
+def fetch_room_eval_map(
+    room: str,
+    goal: str,
+    generation: int,
+    *,
+    island_id: int = 0,
+    trusted_only: bool = True,
+) -> dict[str, dict]:
+    items = fetch_room_evals(room, goal, generation, island_id=island_id, trusted_only=trusted_only)
     return {str(it["hash"]): it for it in items if isinstance(it, dict) and it.get("hash")}
 
 
@@ -645,6 +656,7 @@ def fetch_room_evals(
     goal: str,
     generation: int,
     *,
+    island_id: int = 0,
     trusted_only: bool = False,
     include_traj: bool = True,
     genome_hashes: Iterable[str] | None = None,
@@ -654,8 +666,14 @@ def fetch_room_evals(
         hash_filter = {str(h) for h in genome_hashes if h}
         if not hash_filter:
             return []
+    eff_island = max(0, int(island_id))
     with SQLITE_SYNC_LOCK:
-        qs = ExternalEvalResult.objects.filter(room=room, goal=goal, generation=generation)
+        qs = ExternalEvalResult.objects.filter(
+            room=room,
+            goal=goal,
+            island_id=eff_island,
+            generation=generation,
+        )
         if trusted_only:
             qs = qs.filter(status="verified")
         if hash_filter is not None:
@@ -680,17 +698,24 @@ class _GenEvalCache:
 
 
 _SHARD_LOCK = threading.Lock()
-_SHARD_LEASES: dict[tuple[str, str, int], dict[str, tuple[str, float]]] = {}
-_SHARD_CURSORS: dict[tuple[str, str, int], int] = {}
-_GEN_EVAL_STATE: dict[tuple[str, str, int], _GenEvalCache] = {}
+_SHARD_LEASES: dict[tuple[str, str, int, int], dict[str, tuple[str, float]]] = {}
+_SHARD_CURSORS: dict[tuple[str, str, int, int], int] = {}
+_GEN_EVAL_STATE: dict[tuple[str, str, int, int], _GenEvalCache] = {}
 
 
-def reset_goal_shard_state(room: str, goal: str = "") -> None:
+def reset_goal_shard_state(room: str, goal: str = "", island_id: int | None = None) -> None:
     clean_goal = (goal or "").strip()
     match_all = not clean_goal or clean_goal == "*"
+    eff_iid = None if island_id is None else max(0, int(island_id))
     with _SHARD_LOCK:
         for store in (_SHARD_LEASES, _SHARD_CURSORS, _GEN_EVAL_STATE):
-            for k in [k for k in store if k[0] == room and (match_all or k[1] == clean_goal)]:
+            for k in [
+                k
+                for k in store
+                if k[0] == room
+                and (match_all or k[1] == clean_goal)
+                and (eff_iid is None or k[2] == eff_iid)
+            ]:
                 store.pop(k, None)
 
 
@@ -712,9 +737,11 @@ def _ensure_gen_eval_state(
     goal: str,
     generation: int,
     *,
-    max_cache_entries: int = 128,
+    island_id: int = 0,
+    max_cache_entries: int = 512,
 ) -> _GenEvalCache:
-    key = (room, goal, int(generation))
+    eff_island = max(0, int(island_id))
+    key = (room, goal, eff_island, int(generation))
     with _SHARD_LOCK:
         if (st := _GEN_EVAL_STATE.get(key)) is not None:
             return st
@@ -723,8 +750,12 @@ def _ensure_gen_eval_state(
     evals: dict[str, dict] = {}
     with SQLITE_SYNC_LOCK:
         rows = list(
-            ExternalEvalResult.objects.filter(room=room, goal=goal, generation=generation)
-            .values_list("genome_hash", "status", "payload_json")
+            ExternalEvalResult.objects.filter(
+                room=room,
+                goal=goal,
+                island_id=eff_island,
+                generation=generation,
+            ).values_list("genome_hash", "status", "payload_json")
         )
     for gh, status, payload_json in rows:
         if not gh:
@@ -750,8 +781,15 @@ def _ensure_gen_eval_state(
         return st
 
 
-def _record_shard_eval_updates(room: str, goal: str, generation: int, stored_items: Iterable[dict]) -> None:
-    key = (room, goal, int(generation))
+def _record_shard_eval_updates(
+    room: str,
+    goal: str,
+    generation: int,
+    stored_items: Iterable[dict],
+    *,
+    island_id: int = 0,
+) -> None:
+    key = (room, goal, max(0, int(island_id)), int(generation))
     with _SHARD_LOCK:
         st = _GEN_EVAL_STATE.get(key)
         leases = _SHARD_LEASES.get(key)
@@ -774,8 +812,14 @@ def _record_shard_eval_updates(room: str, goal: str, generation: int, stored_ite
             _SHARD_LEASES.pop(key, None)
 
 
-def get_cached_gen_eval_state(room: str, goal: str, generation: int) -> tuple[set[str], dict[str, dict]]:
-    st = _ensure_gen_eval_state(room, goal, generation)
+def get_cached_gen_eval_state(
+    room: str,
+    goal: str,
+    generation: int,
+    *,
+    island_id: int = 0,
+) -> tuple[set[str], dict[str, dict]]:
+    st = _ensure_gen_eval_state(room, goal, generation, island_id=island_id)
     with _SHARD_LOCK:
         return set(st.verified), dict(st.evals)
 
@@ -797,25 +841,31 @@ def claim_crowd_eval_shard_indices(
     pop_hashes: Sequence[str],
     *,
     peer_id: str,
+    island_id: int = 0,
     batch_size: int = 4,
     lease_ttl_sec: float = 45.0,
     done_hashes: set[str] | None = None,
     pop_hash_set: frozenset[str] | set[str] | None = None,
     max_batch_size: int = MAX_SHARD_CLAIM_BATCH,
-    max_lease_buckets: int = 256,
+    max_lease_buckets: int = 512,
 ) -> tuple[list[int], int]:
     """O(batch_size) roving-cursor shard allocator returning ``(chosen_indices, completed_count)``."""
     total = len(pop_hashes)
     if total == 0 or batch_size <= 0:
         return [], 0
 
-    done = done_hashes if done_hashes is not None else get_cached_gen_eval_state(room, goal, generation)[0]
+    eff_island = max(0, int(island_id))
+    done = (
+        done_hashes
+        if done_hashes is not None
+        else get_cached_gen_eval_state(room, goal, generation, island_id=eff_island)[0]
+    )
     completed_cnt = count_verified_population(done, pop_hashes, pop_hash_set)
     if completed_cnt >= total:
         return [], completed_cnt
 
     now = time.monotonic()
-    key = (room, goal, int(generation))
+    key = (room, goal, eff_island, int(generation))
     eff_batch = max(1, min(max_batch_size, int(batch_size)))
 
     with _SHARD_LOCK:

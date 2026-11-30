@@ -25,6 +25,7 @@ class ExternalEvalResult(models.Model):
 
     room = models.CharField(max_length=64, db_index=True)
     goal = models.CharField(max_length=64, db_index=True)
+    island_id = models.IntegerField(default=0, db_index=True)
     generation = models.IntegerField(default=0, db_index=True)
     genome_hash = models.CharField(max_length=32, db_index=True)
     status = models.CharField(max_length=16, default="pending", db_index=True)  # pending | verified | disputed
@@ -35,13 +36,13 @@ class ExternalEvalResult(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(
-                fields=["room", "goal", "generation", "genome_hash"],
+                fields=["room", "goal", "island_id", "generation", "genome_hash"],
                 name="uniq_external_eval",
             )
         ]
 
     def __str__(self) -> str:
-        return f"EvalRecord({self.room}/{self.goal} g{self.generation} {self.genome_hash} [{self.status}])"
+        return f"EvalRecord({self.room}/{self.goal}#{self.island_id} g{self.generation} {self.genome_hash} [{self.status}])"
 
 
 class ContributorTrust(models.Model):
@@ -100,3 +101,64 @@ class RoomEvolutionState(models.Model):
 
     def __str__(self) -> str:
         return f"EvolutionState({self.room})"
+
+
+class IslandState(models.Model):
+    """Partitioned per-island evolution state so archipelagos (e.g. 250x250) persist in O(1) island rows."""
+
+    room = models.CharField(max_length=64, db_index=True)
+    goal = models.CharField(max_length=64, db_index=True)
+    island_id = models.IntegerField(default=0, db_index=True)
+    generation = models.IntegerField(default=0)
+    phase = models.CharField(max_length=16, default="voting")
+    sim_completed = models.IntegerField(default=0)
+    population_size = models.IntegerField(default=0)
+    head_uuid = models.CharField(max_length=16, blank=True, default="")
+    best_score = models.FloatField(null=True, blank=True)
+    migrants_sent = models.IntegerField(default=0)
+    migrants_received = models.IntegerField(default=0)
+    state_json = models.TextField()
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["room", "goal", "island_id"],
+                name="uniq_island_state",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["room", "goal", "generation"], name="idx_island_room_goal_gen"),
+        ]
+
+    def __str__(self) -> str:
+        return f"IslandState({self.room}/{self.goal}#{self.island_id} g{self.generation})"
+
+
+class IslandMigrationPacket(models.Model):
+    """Asynchronous cross-island migration mailbox packet (bounded O(m) migrants per packet)."""
+
+    room = models.CharField(max_length=64, db_index=True)
+    goal = models.CharField(max_length=64, db_index=True)
+    src_island = models.IntegerField()
+    dst_island = models.IntegerField(db_index=True)
+    src_generation = models.IntegerField(default=0)
+    epoch = models.IntegerField(default=0)
+    strategy = models.CharField(max_length=32, blank=True, default="")
+    topology = models.CharField(max_length=32, blank=True, default="")
+    consumed = models.BooleanField(default=False, db_index=True)
+    consumed_at_gen = models.IntegerField(null=True, blank=True)
+    genomes_json = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["room", "goal", "dst_island", "consumed", "id"],
+                name="idx_migration_inbox",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        st = "consumed" if self.consumed else "pending"
+        return f"Migration({self.room}/{self.goal} #{self.src_island}->#{self.dst_island} e{self.epoch} [{st}])"
