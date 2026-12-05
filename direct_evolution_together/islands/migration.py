@@ -152,7 +152,7 @@ def _pop_mailbox_immigrants(
         base_qs = IslandMigrationPacket.objects.filter(
             room=room, goal=goal, dst_island=int(island_id), consumed=False
         ).order_by("id")
-        if allow_absorb:
+        if allow_absorb and cap > 0:
             absorb_qs = base_qs.filter(epoch__lte=current_epoch) if ic.migration_mode == "sync_epoch" else base_qs
             consumed_ids: list[int] = []
             for pkt in absorb_qs[: max(cap, 8)]:
@@ -212,7 +212,10 @@ def run_island_migration(
     )
 
     target_len = len(next_genomes) if next_genomes is not None else int((brood_doc or {}).get("pop_size") or len(prev_genomes))
-    cap = ic.effective_migration_count(target_len) or max(1, min(ic.migration_count or 2, max(1, target_len - 1)))
+    cap = ic.effective_migration_count(target_len)
+    if cap <= 0 and (ic.migration_count > 0 or ic.migration_frac > 0.0):
+        fallback_n = ic.migration_count if ic.migration_count > 0 else round(target_len * ic.migration_frac)
+        cap = max(1, min(int(fallback_n), max(1, target_len - 1)))
     batch_imm, remaining_inbox = _pop_mailbox_immigrants(
         room=room, goal=goal, island_id=island_id, next_gen=next_gen, ic=ic, cap=cap
     )

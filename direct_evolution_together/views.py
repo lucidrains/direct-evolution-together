@@ -86,6 +86,7 @@ from direct_evolution_together.islands import (
     IslandConfig,
     create_island_population,
     get_island_options_payload,
+    get_lobby_goal_island_config,
     resolve_migration_sources,
     resolve_migration_targets,
 )
@@ -1870,6 +1871,7 @@ def _format_uuid_hit(
     entry: dict,
     gh: str,
     island_id: int = 0,
+    num_islands: int = 1,
 ) -> dict[str, object]:
     evs = (
         fetch_room_evals(
@@ -1890,6 +1892,7 @@ def _format_uuid_hit(
         "room": room_slug,
         "goal": goal_name,
         "island_id": int(island_id),
+        "num_islands": max(1, int(num_islands)),
         "task": task_id,
         "env_params": env_params,
         "generation": entry_gen,
@@ -1911,6 +1914,15 @@ def _search_goals_for_uuid(room_slug: str, goals: list, clean_uuid: str) -> dict
         task_id = normalize_task_id(str(goal.get("task") or "image"))
         gen_num = int(goal.get("generation", 0))
         iid = max(0, int(goal.get("island_id", 0) or 0))
+        num_isl = max(
+            1,
+            int(
+                goal.get("num_islands")
+                or IslandConfig.coerce(
+                    goal.get("island_config") or (goal.get("params") or {}).get("island_config")
+                ).num_islands
+            ),
+        )
         env_params = goal.get("env_params") if isinstance(goal.get("env_params"), dict) else {}
 
         for idx, g in enumerate(goal.get("genomes") or []):
@@ -1918,7 +1930,8 @@ def _search_goals_for_uuid(room_slug: str, goals: list, clean_uuid: str) -> dict
                 gh = str(g.get("hash") or genome_content_hash(g, length=20))
                 return _format_uuid_hit(
                     clean_uuid=clean_uuid, room_slug=room_slug, goal_name=g_name, task_id=task_id,
-                    env_params=env_params, entry_gen=gen_num, idx=idx, is_live=True, entry=g, gh=gh, island_id=iid,
+                    env_params=env_params, entry_gen=gen_num, idx=idx, is_live=True, entry=g, gh=gh,
+                    island_id=iid, num_islands=num_isl,
                 )
 
         for node in goal.get("lineage") or []:
@@ -1926,7 +1939,7 @@ def _search_goals_for_uuid(room_slug: str, goals: list, clean_uuid: str) -> dict
                 return _format_uuid_hit(
                     clean_uuid=clean_uuid, room_slug=room_slug, goal_name=g_name, task_id=task_id,
                     env_params=env_params, entry_gen=int(node.get("gen", 0)), idx=None, is_live=False,
-                    entry=node, gh=str(node.get("hash") or ""), island_id=iid,
+                    entry=node, gh=str(node.get("hash") or ""), island_id=iid, num_islands=num_isl,
                 )
     return None
 
@@ -1952,6 +1965,7 @@ def _pack_uuid_hit_from_raw(raw_hit: dict, clean_uuid: str) -> dict[str, object]
         entry=entry,
         gh=gh,
         island_id=max(0, int(raw_hit.get("island_id", 0) or 0)),
+        num_islands=max(1, int(raw_hit.get("num_islands", 1) or 1)),
     )
 
 
@@ -1995,7 +2009,7 @@ def _find_individual_by_uuid(ind_uuid: str, room_hint: str = "") -> dict[str, ob
     db_qs = RoomEvolutionState.objects.all()
     rows = list(db_qs)
     rows.sort(key=lambda r: (0 if (hint and r.room == hint) else (1 if r.room == "lobby" else 2), r.room))
-    room_goal_meta: dict[tuple[str, str], tuple[str, dict]] = {}
+    room_goal_meta: dict[tuple[str, str], tuple[str, dict, int]] = {}
     for row in rows:
         try:
             parsed = json.loads(row.state_json)
@@ -2004,9 +2018,19 @@ def _find_individual_by_uuid(ind_uuid: str, room_hint: str = "") -> dict[str, ob
         if isinstance(parsed, dict):
             for g in parsed.get("goals") or []:
                 if isinstance(g, dict) and g.get("name"):
+                    g_num_isl = max(
+                        1,
+                        int(
+                            g.get("num_islands")
+                            or IslandConfig.coerce(
+                                g.get("island_config") or (g.get("params") or {}).get("island_config")
+                            ).num_islands
+                        ),
+                    )
                     room_goal_meta[(row.room, str(g["name"]))] = (
                         normalize_task_id(str(g.get("task") or "image")),
                         g.get("env_params") if isinstance(g.get("env_params"), dict) else {},
+                        g_num_isl,
                     )
             hit = _search_goals_for_uuid(row.room, parsed.get("goals") or [], clean_uuid)
             if hit is not None:
@@ -2025,13 +2049,14 @@ def _find_individual_by_uuid(ind_uuid: str, room_hint: str = "") -> dict[str, ob
             continue
         if not isinstance(idoc, dict):
             continue
-        t_id, env_p = room_goal_meta.get((irow.room, irow.goal), ("image", {}))
+        t_id, env_p, g_num_isl = room_goal_meta.get((irow.room, irow.goal), ("image", {}, 2))
         pseudo_goal = {
             "name": irow.goal,
             "task": t_id,
             "env_params": env_p,
             "generation": irow.generation,
             "island_id": irow.island_id,
+            "num_islands": max(2, g_num_isl),
             "genomes": idoc.get("genomes") or [],
             "lineage": idoc.get("lineage") or [],
         }
@@ -2056,12 +2081,13 @@ def individual_permalink(request: HttpRequest, ind_uuid: str, room: str = "") ->
     target_room = str(found["room"])
     target_goal = str(found["goal"])
     target_island = int(found.get("island_id", 0) or 0)
+    target_num_islands = max(1, int(found.get("num_islands", 1) or 1))
     return index(
         request,
         room=target_room,
         initial_goal_override=target_goal,
         initial_ind_override=str(found["uuid"]),
-        initial_island_override=target_island if target_island > 0 else None,
+        initial_island_override=target_island if (target_island > 0 or target_num_islands > 1) else None,
     )
 
 
@@ -2708,12 +2734,21 @@ def _perform_admin_reset(room: str, goal: str, configured: str) -> tuple[bool, i
     task_map = _room_goal_tasks(room)
     reset_goals: list[str] = []
     for goal_name, pop_size in targets:
+        is_arch = (
+            IslandState.objects.filter(room=room, goal=goal_name).exists()
+            or (room == "lobby" and get_lobby_goal_island_config(goal_name) is not None)
+        )
         reset_populora_goal_runtime(room, goal_name)
         reset_goal_shard_state(room, goal_name)
         _invalidate_goal_index_cache(room, goal_name)
         IslandState.objects.filter(room=room, goal=goal_name).delete()
         IslandMigrationPacket.objects.filter(room=room, goal=goal_name).delete()
-        genomes = create_task_population(task_map.get(goal_name, "image"), int(pop_size))
+        task_id = task_map.get(goal_name, "image")
+        genomes = (
+            create_island_population(task_id, int(pop_size), room=room, goal=goal_name, island_id=0)
+            if is_arch
+            else create_task_population(task_id, int(pop_size))
+        )
         r_status, r_err = _apply_goal_reset_dispatch(room, goal_name, genomes, configured)
         if r_status != 200:
             return False, r_status, r_err or "Failed to reset goal.", reset_goals
@@ -2760,8 +2795,12 @@ def _perform_admin_clear(room: str, goal: str, configured: str) -> tuple[bool, i
             return False, 404, f"Goal '{goal}' not found in room '{room}' (available: {available}).", []
         reset_populora_goal_runtime(room, goal)
         default_p = cap_by_goal.get(goal) or settings.POPULATION_SIZE
-        genomes = create_task_population(
-            task_by_goal.get(goal, "image"), int(pop_map.get(goal, default_p))
+        g_task = task_by_goal.get(goal, "image")
+        g_pop = int(pop_map.get(goal, default_p))
+        genomes = (
+            create_island_population(g_task, g_pop, room="lobby", goal=goal, island_id=0)
+            if get_lobby_goal_island_config(goal) is not None
+            else create_task_population(g_task, g_pop)
         )
         _clear_persisted_room_state(room, goal)
         c_status, c_err = _apply_room_clear_dispatch(room, genomes, goal, configured)

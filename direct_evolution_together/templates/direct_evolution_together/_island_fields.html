@@ -1,0 +1,112 @@
+<details class="room-ga-details island-config-details" id="{{ prefix }}-island-details">
+  <summary>
+    <span class="island-details-title">
+      <svg class="island-details-chev" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M6 4l4 4-4 4" />
+      </svg>
+      <span>Islands</span>
+    </span>
+    <span id="{{ prefix }}-island-capacity" class="island-config-cap">Off (1 population)</span>
+  </summary>
+  <div class="island-config-body">
+    <div class="island-count-row">
+      <div class="island-count-copy">
+        <label class="island-count-label" for="{{ prefix }}-num-islands">Number of islands</label>
+        <span class="ga-param-hint">Separate sub-populations that periodically share individuals</span>
+      </div>
+      <div class="island-count-controls">
+        <div class="island-preset-group" role="group" aria-label="Island count presets">
+          <button type="button" class="island-preset-btn" data-island-preset="1">1</button>
+          <button type="button" class="island-preset-btn" data-island-preset="4">4</button>
+          <button type="button" class="island-preset-btn" data-island-preset="8">8</button>
+          <button type="button" class="island-preset-btn" data-island-preset="16">16</button>
+        </div>
+        <input id="{{ prefix }}-num-islands" class="pop-input island-num-input" type="number" min="1" max="1024" step="1" value="{{ initial_island_config.num_islands|default:1 }}" aria-label="Number of islands" />
+      </div>
+    </div>
+
+    <div id="{{ prefix }}-island-active-wrap" class="island-active-wrap" hidden>
+      <div class="room-ga-grid">
+        <label class="ga-param-card" title="Generations between migrations on each island (0 disables migration)">
+          <span class="ga-param-top"><span>Migrate every</span><span class="ga-param-range">gens (0 = off)</span></span>
+          <input id="{{ prefix }}-mig-interval" class="pop-input" type="number" min="0" max="1000" step="1" value="{{ initial_island_config.migration_interval|default:5 }}" />
+        </label>
+        <label class="ga-param-card" id="{{ prefix }}-mig-count-wrap" title="Individuals sent per migration event">
+          <span class="ga-param-top"><span>Migrants / event</span><span class="ga-param-range">0–256</span></span>
+          <input id="{{ prefix }}-mig-count" class="pop-input" type="number" min="0" max="256" step="1" value="{{ initial_island_config.migration_count|default:2 }}" />
+        </label>
+        <label class="ga-param-card is-wide" id="{{ prefix }}-mig-topo-wrap" title="Which neighboring islands exchange migrants">
+          <span class="ga-param-top"><span>Migration topology</span></span>
+          <select id="{{ prefix }}-mig-topo" class="task-select">
+            <option value="ring_cw">Ring (clockwise)</option>
+            <option value="ring_ccw">Ring (counter-clockwise)</option>
+            <option value="ring_bidirectional">Ring (bidirectional)</option>
+            <option value="torus_2d">2D Grid (torus)</option>
+            <option value="hypercube">Hypercube</option>
+            <option value="star_hub">Star hub (0 &harr; all)</option>
+            <option value="star_out">Star outward (0 &rarr; all)</option>
+            <option value="star_in">Star inward (all &rarr; 0)</option>
+            <option value="chain">Chain (0 &rarr; K-1)</option>
+            <option value="chain_reverse">Chain reverse (K-1 &rarr; 0)</option>
+            <option value="random">Random pairs</option>
+            <option value="all_to_all">All-to-all</option>
+            <option value="custom">Custom edges</option>
+          </select>
+        </label>
+        <label class="ga-param-card is-wide" id="{{ prefix }}-mig-edges-wrap" hidden title="Directed edges e.g. 0->1, 1->2, 2->0">
+          <span class="ga-param-top"><span>Custom directed edges</span><span class="ga-param-range">e.g. 0-&gt;1, 1-&gt;2, 2-&gt;0</span></span>
+          <input id="{{ prefix }}-mig-edges" type="text" placeholder="0->1, 1->2, 2->0" />
+        </label>
+      </div>
+
+      <details class="island-adv-details">
+        <summary>
+          <span>Advanced migration &amp; assignment</span>
+        </summary>
+        <div class="room-ga-grid">
+          <label class="ga-param-card" title="How emigrants are chosen on the source island">
+            <span class="ga-param-top"><span>Migrant selection</span></span>
+            <select id="{{ prefix }}-mig-select" class="task-select">
+              <option value="elites">Top fitness (elites)</option>
+              <option value="fuss">Fitness-uniform (FUSS)</option>
+              <option value="tournament">Tournament</option>
+              <option value="diverse">Most diverse</option>
+              <option value="random">Random</option>
+            </select>
+          </label>
+          <label class="ga-param-card" title="How arriving migrants join the destination island">
+            <span class="ga-param-top"><span>Migrant integration</span></span>
+            <select id="{{ prefix }}-mig-replace" class="task-select">
+              <option value="replace_worst">Replace weakest</option>
+              <option value="crossover_inject">Breed with local elite</option>
+              <option value="swap_non_elite">FUSS non-elite swap</option>
+              <option value="replace_random">Replace random</option>
+            </select>
+          </label>
+          <label class="ga-param-card" id="{{ prefix }}-mig-dir-wrap" title="Reverse or symmetrize directed topology edges">
+            <span class="ga-param-top"><span>Edge direction</span></span>
+            <select id="{{ prefix }}-mig-dir" class="task-select">
+              <option value="forward">Forward</option>
+              <option value="reverse">Reverse</option>
+              <option value="bidirectional">Bidirectional</option>
+            </select>
+          </label>
+          <label class="ga-param-card" title="How joining participants are assigned to islands">
+            <span class="ga-param-top"><span>Participant assignment</span></span>
+            <select id="{{ prefix }}-shard-strategy" class="task-select">
+              <option value="least_loaded">Spread evenly</option>
+              <option value="pack_to_cap">Fill teams to cap</option>
+              <option value="lagging_first">Lagging islands first</option>
+              <option value="round_robin">Round robin</option>
+              <option value="consistent_hash">Sticky per user</option>
+            </select>
+          </label>
+          <label class="ga-param-card" id="{{ prefix }}-team-cap-wrap" hidden title="Target participants per island before opening another">
+            <span class="ga-param-top"><span>Team size cap</span><span class="ga-param-range">1–64</span></span>
+            <input id="{{ prefix }}-team-cap" class="pop-input" type="number" min="1" max="64" step="1" value="{{ initial_island_config.target_researchers_per_island|default:1 }}" />
+          </label>
+        </div>
+      </details>
+    </div>
+  </div>
+</details>

@@ -300,7 +300,14 @@ func clamp_island_config(ic: IslandConfig): IslandConfig =
   let mf = clamp(ic.migration_frac, 0.0, 0.5)
   let sel = if ic.migrant_selection.strip().len > 0: ic.migrant_selection.strip().to_lower_ascii()[0 ..< min(32, ic.migrant_selection.strip().len)] else: "elites"
   let rep = if ic.migrant_replacement.strip().len > 0: ic.migrant_replacement.strip().to_lower_ascii()[0 ..< min(32, ic.migrant_replacement.strip().len)] else: "replace_worst"
-  let topo = if ic.migration_topology.strip().len > 0: ic.migration_topology.strip().to_lower_ascii()[0 ..< min(32, ic.migration_topology.strip().len)] else: "ring_cw"
+  let raw_topo = if ic.migration_topology.strip().len > 0: ic.migration_topology.strip().to_lower_ascii()[0 ..< min(32, ic.migration_topology.strip().len)] else: "ring_cw"
+  let topo =
+    case raw_topo
+    of "ring": "ring_cw"
+    of "star": "star_hub"
+    of "fully_connected": "all_to_all"
+    of "grid": "torus_2d"
+    else: raw_topo
   let raw_dir = ic.migration_direction.strip().to_lower_ascii()
   let dir = if raw_dir in ["forward", "reverse", "bidirectional"]: raw_dir else: "forward"
   let raw_mode = ic.migration_mode.strip().to_lower_ascii()
@@ -1676,16 +1683,29 @@ proc archipelago_meta_suffix(arch: GoalPopulation; iid: int): string {.gcsafe.} 
   let nb = compute_island_neighbors_preview(ic, clamped_id)
   let nb_json = $(%*{"out": nb.out_n, "in": nb.in_n})
   let ic_json = $island_config_json(ic)
+  let total_res = archipelago_total_researchers(arch)
   let stats_json = $(%*{
     "num_islands": k,
     "island_pop_size": arch.island_pop_size,
     "total_population_size": k * arch.island_pop_size,
     "materialized": archipelago_materialized_count(arch),
     "hot": arch.hot_island_ids.len,
-    "total_researchers": archipelago_total_researchers(arch),
+    "total_researchers": total_res,
   })
+  var strip_json = ""
+  if k <= 12 and arch.island_summaries.len >= k:
+    var strip_arr = new_j_array()
+    for i in 0 ..< k:
+      let si = arch.island_summaries[i]
+      strip_arr.add(%*{
+        "id": i,
+        "gen": si.generation,
+        "users": arch.island_member_count(i),
+        "pending": si.pending_immigrants,
+      })
+    strip_json = $strip_arr
   let is_loading = clamped_id notin arch.hot_island_ids
-  result = new_string_of_cap(ic_json.len + nb_json.len + stats_json.len + 240)
+  result = new_string_of_cap(ic_json.len + nb_json.len + stats_json.len + strip_json.len + 280)
   result.add(",\"island_id\":")
   result.add($clamped_id)
   result.add(",\"num_islands\":")
@@ -1698,6 +1718,8 @@ proc archipelago_meta_suffix(arch: GoalPopulation; iid: int): string {.gcsafe.} 
   result.add(if is_loading: "true" else: "false")
   result.add(",\"island_researchers\":")
   result.add($arch.island_member_count(clamped_id))
+  result.add(",\"total_researchers\":")
+  result.add($total_res)
   result.add(",\"migrants_sent\":")
   result.add($s.migrants_sent)
   result.add(",\"migrants_received\":")
@@ -1710,6 +1732,9 @@ proc archipelago_meta_suffix(arch: GoalPopulation; iid: int): string {.gcsafe.} 
   result.add(ic_json)
   result.add(",\"archipelago_stats\":")
   result.add(stats_json)
+  if strip_json.len > 0:
+    result.add(",\"island_strip\":")
+    result.add(strip_json)
 
 proc archipelago_island_to_json_str(
   arch: GoalPopulation;
@@ -4837,14 +4862,16 @@ proc get_room_island_slice_json*(room, goal_name: string; island_id, generation:
 proc get_room_goal_slice_json*(room, goal_name: string; generation: int; indices_json: string): string {.exportpy, gcsafe.} =
   get_room_island_slice_json(room, goal_name, 0, generation, indices_json)
 
-proc pack_uuid_hit_json(room, goal, task, env_json: string; gen, idx: int; is_live: bool; genome_raw: string; island_id: int = 0): string {.gcsafe.} =
-  result = new_string_of_cap(genome_raw.len + env_json.len + 184)
+proc pack_uuid_hit_json(room, goal, task, env_json: string; gen, idx: int; is_live: bool; genome_raw: string; island_id: int = 0; num_islands: int = 1): string {.gcsafe.} =
+  result = new_string_of_cap(genome_raw.len + env_json.len + 204)
   result.add(if is_live: "{\"ok\":true,\"is_live\":true,\"room\":" else: "{\"ok\":true,\"is_live\":false,\"room\":")
   result.add(escape_json(room))
   result.add(",\"goal\":")
   result.add(escape_json(goal))
   result.add(",\"island_id\":")
   result.add($island_id)
+  result.add(",\"num_islands\":")
+  result.add($max(1, num_islands))
   result.add(",\"task\":")
   result.add(escape_json(task))
   result.add(",\"env_params\":")
@@ -4869,8 +4896,9 @@ proc get_room_individual_by_uuid_json*(room, ind_uuid: string): string {.exportp
     hit_gen = 0
     hit_idx = -1
     hit_iid = 0
+    hit_num_isl = 1
     hit_raw = ""
-    lineage_candidates: seq[tuple[g_name, task_str, env_str, lin_json: string, iid: int]] = @[]
+    lineage_candidates: seq[tuple[g_name, task_str, env_str, lin_json: string, iid, num_isl: int]] = @[]
   with_state_lock:
     if room in room_evolution and not room_evolution[room].initializing:
       let evo = room_evolution[room]
@@ -4880,6 +4908,7 @@ proc get_room_individual_by_uuid_json*(room, ind_uuid: string): string {.exportp
         let t_str = if g0.task.len > 0: g0.task else: "image"
         let e_str = if g0.env_params_json.len > 0: g0.env_params_json else: "{}"
         if g0.is_archipelago():
+          let k = g0.params.island_cfg.num_islands
           for iid in g0.hot_island_ids:
             let ikey = zkey(room, g_name, iid)
             if ikey notin island_zones: continue
@@ -4888,29 +4917,29 @@ proc get_room_individual_by_uuid_json*(room, ind_uuid: string): string {.exportp
               let idx = inst.uuid_to_idx[clean_u]
               if idx >= 0 and idx < inst.genome_items.len:
                 hit_goal = g0.name; hit_task = t_str; hit_env = e_str
-                hit_gen = inst.generation; hit_idx = idx; hit_iid = iid; hit_raw = inst.genome_items[idx]
+                hit_gen = inst.generation; hit_idx = idx; hit_iid = iid; hit_num_isl = k; hit_raw = inst.genome_items[idx]
                 break
             if inst.lineage_json.len > 0:
-              lineage_candidates.add((g0.name, t_str, e_str, inst.lineage_json, iid))
+              lineage_candidates.add((g0.name, t_str, e_str, inst.lineage_json, iid, k))
           if hit_raw.len > 0: break
         else:
           if clean_u in g0.uuid_to_idx:
             let idx = g0.uuid_to_idx[clean_u]
             if idx >= 0 and idx < g0.genome_items.len:
               hit_goal = g0.name; hit_task = t_str; hit_env = e_str
-              hit_gen = g0.generation; hit_idx = idx; hit_iid = 0; hit_raw = g0.genome_items[idx]
+              hit_gen = g0.generation; hit_idx = idx; hit_iid = 0; hit_num_isl = 1; hit_raw = g0.genome_items[idx]
               break
           if g0.lineage_json.len > 0:
-            lineage_candidates.add((g0.name, t_str, e_str, g0.lineage_json, 0))
+            lineage_candidates.add((g0.name, t_str, e_str, g0.lineage_json, 0, 1))
   if hit_raw.len > 0:
-    return pack_uuid_hit_json(room, hit_goal, hit_task, hit_env, hit_gen, hit_idx, true, hit_raw, hit_iid)
+    return pack_uuid_hit_json(room, hit_goal, hit_task, hit_env, hit_gen, hit_idx, true, hit_raw, hit_iid, hit_num_isl)
   for cand in lineage_candidates:
     try:
       let parsed = parse_json(cand.lin_json)
       if parsed.kind == JArray:
         for node in parsed:
           if node.kind == JObject and node.get_or_default("uuid").get_str("").strip().to_lower_ascii() == clean_u:
-            return pack_uuid_hit_json(room, cand.g_name, cand.task_str, cand.env_str, node.get_or_default("gen").get_int(0), -1, false, $node, cand.iid)
+            return pack_uuid_hit_json(room, cand.g_name, cand.task_str, cand.env_str, node.get_or_default("gen").get_int(0), -1, false, $node, cand.iid, cand.num_isl)
     except CatchableError:
       discard
   ""
@@ -5519,6 +5548,9 @@ proc seed_room_goals*(room, goals_json: string) {.exportpy.} =
   with_state_lock:
     purge_room_zones_locked(room)
     room_evolution[room] = populate_room_goals_locked(room, parsed, cfg.params, det.genomes_list)
+    for g_name, g in room_evolution[room].goals:
+      if g.is_archipelago() and 0 in g.hot_island_ids:
+        dirty_islands.incl((room: room, goal: g_name, island_id: 0))
     dirty_rooms.incl(room)
 
 proc drain_evo_jobs*(): string {.exportpy.} =
@@ -5732,9 +5764,15 @@ proc clear_room_evolution*(room, goals_json, goal_name, username: string) {.expo
           evo.goals[target_goal] = init_goal_population_locked(
             room, target_goal, goal_task, goals_json, single_items_len, gp, env_params_json = goal_env_json
           )
+          let cleared_arch = evo.goals[target_goal].is_archipelago()
+          if cleared_arch and 0 in evo.goals[target_goal].hot_island_ids:
+            dirty_islands.incl((room: room, goal: target_goal, island_id: 0))
           room_evolution[room] = evo
           dirty_rooms.incl(room)
-          queue_goal_updated_outbox_locked(room, evo.goals[target_goal], now_ms(), outbox)
+          if cleared_arch:
+            queue_evolution_state_outbox_locked(room, outbox)
+          else:
+            queue_goal_updated_outbox_locked(room, evo.goals[target_goal], now_ms(), outbox)
           sys_payload = system_msg_payload(username & " cleared \"" & target_goal & "\" to gen 0")
           targets = room_targets(room)
     else:
@@ -5758,6 +5796,9 @@ proc clear_room_evolution*(room, goals_json, goal_name, username: string) {.expo
           targets = room_targets(room)
       else:
         room_evolution[room] = populate_room_goals_locked(room, parsed, dp, detached_genomes)
+        for g_name, g in room_evolution[room].goals:
+          if g.is_archipelago() and 0 in g.hot_island_ids:
+            dirty_islands.incl((room: room, goal: g_name, island_id: 0))
         dirty_rooms.incl(room)
         queue_evolution_state_outbox_locked(room, outbox)
         sys_payload = system_msg_payload(username & " cleared room evolution state to gen 0")

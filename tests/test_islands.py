@@ -65,19 +65,39 @@ def _ws_server(**kwargs):
 
 def test_island_migration_mechanics():
     # Directed topologies, exact inverses (including partial-row torus_2d), and O(m) fanout at K=250
-    for topo, k in (("ring", 6), ("torus_2d", 10), ("ladder", 8), ("star", 6)):
+    for topo, k in (
+        ("ring_cw", 6),
+        ("ring_ccw", 6),
+        ("ring_bidirectional", 6),
+        ("torus_2d", 10),
+        ("hypercube", 8),
+        ("star_hub", 6),
+        ("star_out", 6),
+        ("star_in", 6),
+        ("chain", 6),
+        ("chain_reverse", 6),
+        ("random", 6),
+    ):
         for direction in ("forward", "reverse", "bidirectional"):
             ic = IslandConfig(num_islands=k, migration_topology=topo, migration_direction=direction)
             for src in range(k):
                 for dst in resolve_migration_targets(src, ic, generation=1, max_targets=k):
                     assert dst != src
-                    assert src in resolve_migration_sources(dst, ic, generation=1)
+                    assert src in resolve_migration_sources(dst, ic, generation=1, max_sources=k)
+
+    # Distinct topology behavior (prevent silent fallback regressions) and canonical aliases
+    assert resolve_migration_targets(0, IslandConfig(num_islands=6, migration_topology="star_hub")) == [1, 2, 3, 4, 5]
+    assert resolve_migration_targets(0, IslandConfig(num_islands=8, migration_topology="hypercube")) == [1, 2, 4]
+    assert resolve_migration_targets(5, IslandConfig(num_islands=6, migration_topology="chain")) == []
+    assert IslandConfig.from_mapping({"migration_topology": "ring"}).migration_topology == "ring_cw"
+    assert IslandConfig.from_mapping({"migration_topology": "star"}).migration_topology == "star_hub"
+    assert IslandConfig.from_mapping({"migration_topology": "fully_connected"}).migration_topology == "all_to_all"
 
     custom = IslandConfig(num_islands=4, migration_topology="custom", migration_edges=((0, 2), (2, 1), (1, 0)))
     assert resolve_migration_targets(0, custom) == [2]
     assert resolve_migration_targets(2, IslandConfig(**{**custom.to_dict(), "migration_direction": "reverse"})) == [0]
 
-    big = IslandConfig(num_islands=250, migration_topology="fully_connected", migration_count=3)
+    big = IslandConfig(num_islands=250, migration_topology="all_to_all", migration_count=3)
     dispatches = distribute_migrants_to_targets(
         [{"id": i} for i in range(3)], resolve_migration_targets(0, big, generation=4, max_targets=8), epoch=1
     )
@@ -184,6 +204,8 @@ def test_islands_sharding_switching_migration_and_scale(client, settings, monkey
             isl_a = state_a["goals"][0]["island_id"]
             isl_b = state_b["goals"][0]["island_id"]
             assert isl_a == 0 and isl_b != isl_a
+            # Small archipelagos include lightweight inline island_strip
+            assert len(state_a["goals"][0].get("island_strip") or []) == 3
 
             # Zone isolation: cursor on island 0 must NOT reach bob on island 1
             ws_a.send(json.dumps({"type": "cursor", "x": 0.4, "y": 0.6}))
@@ -246,6 +268,8 @@ def test_islands_sharding_switching_migration_and_scale(client, settings, monkey
                 )["goal"]
             head0 = g0["genomes"][0]["uuid"]
             assert len(g0["genomes"]) == 250
+            # Large archipelagos omit island_strip to keep payloads O(1)
+            assert "island_strip" not in g0
 
             for target_iid in (1, 2, 3, 4, 5):
                 ws.send(json.dumps({"type": "select_island", "goal": "Mega 250", "island_id": target_iid}))
@@ -315,10 +339,13 @@ def test_deploy_splits_butterfly_into_four_islands(client, settings, monkeypatch
                 preserved[g["uuid"]] = g["weights"]
     assert preserved == orig_uuids
 
-    # Permalink for an original evolved founder resolves to its island
-    sample_uuid = next(iter(orig_uuids))
-    perm = client.get(f"/api/individuals/{sample_uuid}/")
-    assert perm.status_code == 200 and perm.json()["island_id"] in (0, 1, 2, 3)
+    # Permalink for an original evolved founder resolves to its island (including Island 0!)
+    island0_doc = json.loads(rows[0].state_json)
+    island0_uuid = next(g["uuid"] for g in island0_doc["genomes"] if g["uuid"] in orig_uuids)
+    perm = client.get(f"/api/individuals/{island0_uuid}/")
+    assert perm.status_code == 200 and perm.json()["island_id"] == 0 and perm.json()["num_islands"] == 4
+    perm_html = client.get(f"/i/{island0_uuid}/").content.decode("utf-8")
+    assert '<script id="det-initial-island" type="application/json">"0"</script>' in perm_html
 
     # Idempotent re-run leaves rows untouched
     call_command("split_goal_islands", from_env=True)

@@ -11,6 +11,17 @@ from direct_evolution_together.islands.config import IslandConfig, bind_registry
 
 TopologyFn = Callable[..., list[int]]
 MIGRATION_TOPOLOGY_REGISTRY: dict[str, TopologyFn] = {}
+TOPOLOGY_ALIASES: dict[str, str] = {
+    "ring": "ring_cw",
+    "star": "star_hub",
+    "fully_connected": "all_to_all",
+    "grid": "torus_2d",
+}
+
+
+def normalize_topology_name(name: str) -> str:
+    clean = str(name or "").strip().lower()
+    return TOPOLOGY_ALIASES.get(clean, clean)
 
 
 def register_migration_topology(name: str, fn: TopologyFn | None = None) -> Any:
@@ -201,7 +212,7 @@ def resolve_migration_targets(
         return []
     epoch = generation // max(1, config.migration_interval) if config.migration_interval > 0 else generation
     cap = max(1, int(max_targets or max(config.migration_count, 8)))
-    topo = config.migration_topology
+    topo = normalize_topology_name(config.migration_topology)
     fn = MIGRATION_TOPOLOGY_REGISTRY.get(topo, _topo_ring_cw)
     kw = dict(epoch=epoch, edges=config.migration_edges, max_targets=cap)
 

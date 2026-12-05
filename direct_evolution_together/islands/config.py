@@ -233,7 +233,10 @@ class IslandConfig:
             MIGRANT_INTEGRATION_REGISTRY,
             MIGRANT_SELECTION_REGISTRY,
         )
-        from direct_evolution_together.islands.topologies import MIGRATION_TOPOLOGY_REGISTRY
+        from direct_evolution_together.islands.topologies import (
+            MIGRATION_TOPOLOGY_REGISTRY,
+            normalize_topology_name,
+        )
 
         base = fallback or cls()
         if not isinstance(raw, Mapping):
@@ -272,6 +275,10 @@ class IslandConfig:
             else tuple((a, b) for a, b in base.migration_edges if 0 <= a < num_islands and 0 <= b < num_islands and a != b)
         )
 
+        raw_topo = _first(("migration_topology", "mig_topo", "mig_topology"))
+        norm_topo = normalize_topology_name(raw_topo) if raw_topo is not None else ""
+        migration_topology = norm_topo if norm_topo in MIGRATION_TOPOLOGY_REGISTRY else base.migration_topology
+
         return cls(
             num_islands=num_islands,
             migration_interval=_int(("migration_interval", "mig_interval"), base.migration_interval, 0, MAX_MIGRATION_INTERVAL),
@@ -279,7 +286,7 @@ class IslandConfig:
             migration_frac=_float(("migration_frac", "mig_frac"), base.migration_frac, 0.0, 0.5),
             migrant_selection=_choice(("migrant_selection", "mig_select", "mig_selection"), base.migrant_selection, MIGRANT_SELECTION_REGISTRY),
             migrant_replacement=_choice(("migrant_replacement", "mig_replace", "mig_replacement"), base.migrant_replacement, MIGRANT_INTEGRATION_REGISTRY),
-            migration_topology=_choice(("migration_topology", "mig_topo", "mig_topology"), base.migration_topology, MIGRATION_TOPOLOGY_REGISTRY),
+            migration_topology=migration_topology,
             migration_direction=_choice(("migration_direction", "mig_dir", "mig_direction"), base.migration_direction, VALID_MIGRATION_DIRECTIONS),
             migration_edges=edges,
             migration_mode=_choice(("migration_mode", "mig_mode"), base.migration_mode, VALID_MIGRATION_MODES),
