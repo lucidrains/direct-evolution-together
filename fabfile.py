@@ -342,6 +342,7 @@ def _runtime_env(cfg: DeployConfig) -> dict[str, str]:
         "MUMMY_CROSSOVER_RATE": cfg.crossover_rate,
         "MUMMY_BROOD_SIZE": str(cfg.brood_size),
         "DET_LOBBY_GOAL_ISLANDS": _env("DET_LOBBY_GOAL_ISLANDS", default="Butterfly:4"),
+        "DET_DJANGO_GZIP": _env("DET_DJANGO_GZIP", default="0"),
     }
     for key, val in sorted(os.environ.items()):
         if key.startswith(ENV_PASSTHROUGH_PREFIXES) and val.strip():

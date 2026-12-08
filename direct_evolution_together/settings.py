@@ -93,8 +93,9 @@ INSTALLED_APPS = [
     "direct_evolution_together.apps.DirectEvolutionTogetherConfig",
 ]
 
+_ENABLE_DJANGO_GZIP = os.getenv("DET_DJANGO_GZIP", "1") == "1"
 MIDDLEWARE = [
-    "direct_evolution_together.middleware.MediaSafeGZipMiddleware",
+    *(["direct_evolution_together.middleware.MediaSafeGZipMiddleware"] if _ENABLE_DJANGO_GZIP else []),
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -125,6 +126,8 @@ DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": _resolve_db_path(),
+        "CONN_MAX_AGE": 600,
+        "CONN_HEALTH_CHECKS": True,
         "OPTIONS": {
             "timeout": 20,
             "transaction_mode": "IMMEDIATE",

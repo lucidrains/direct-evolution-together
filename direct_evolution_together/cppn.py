@@ -51,6 +51,17 @@ def _alloc_genome_id() -> int:
         return next(_genome_counter)
 
 
+def _alloc_genome_ids(count: int) -> list[int]:
+    if count <= 0:
+        return []
+    with _counter_lock:
+        start = next(_genome_counter)
+        if count > 1:
+            for _ in range(count - 1):
+                next(_genome_counter)
+        return list(range(start, start + count))
+
+
 def alloc_short_uuid() -> str:
     """Allocate a compact 8-character lowercase hex UUID without perturbing PyTorch RNG."""
     return secrets.token_hex(4)
@@ -300,9 +311,147 @@ class CPPN(nn.Module):
         return net
 
 
+def _get_cppn_rng() -> np.random.Generator:
+    """Derive a fast PCG64 generator from NumPy's global RNG so np.random.seed() is honored."""
+    return np.random.default_rng(int(np.random.randint(0, 2**31 - 1)))
+_LAYER_SPECS: tuple[tuple[int, int, int, int, int, int, float, float, float], ...] = (
+    # (in_f, out_f, w0, w1, b0, b1, keep_prob, w_std, b_std)
+    (4, 12, 0, 48, 0, 12, 0.55, 1.6, 0.4),
+    (12, 12, 48, 192, 12, 24, 0.35, 1.1, 0.4),
+    (12, 12, 192, 336, 24, 36, 0.35, 1.1, 0.4),
+    (12, 3, 336, 372, 36, 39, 0.45, 1.0, 0.25),
+)
+
+
+def _np_rows_to_dicts(
+    w_arr: np.ndarray,
+    b_arr: np.ndarray,
+    a_arr: np.ndarray,
+    *,
+    parents_list: Sequence[list[int]],
+    ops_list: Sequence[str],
+    digits: int = 4,
+) -> list[dict]:
+    n = int(w_arr.shape[0])
+    if n == 0:
+        return []
+    ids = _alloc_genome_ids(n)
+    w_r = np.round(w_arr.astype(np.float64, copy=False), digits)
+    w_r[w_r == 0.0] = 0.0
+    b_r = np.round(b_arr.astype(np.float64, copy=False), digits)
+    b_r[b_r == 0.0] = 0.0
+    w_lists = w_r.tolist()
+    b_lists = b_r.tolist()
+    a_lists = a_arr.astype(np.int64, copy=False).tolist()
+    out: list[dict] = []
+    for i in range(n):
+        wl = [0 if v == 0.0 else v for v in w_lists[i]]
+        bl = [0 if v == 0.0 else v for v in b_lists[i]]
+        out.append({
+            "id": ids[i],
+            "uuid": alloc_short_uuid(),
+            "parents": parents_list[i],
+            "op": ops_list[i],
+            "weights": wl,
+            "biases": bl,
+            "activations": a_lists[i],
+        })
+    return out
+
+
+def _np_random_cppns(count: int) -> list[dict]:
+    if count <= 0:
+        return []
+    rng = _get_cppn_rng()
+    w_all = np.empty((count, NUM_WEIGHTS), dtype=np.float32)
+    b_all = np.empty((count, NUM_BIASES), dtype=np.float32)
+    for in_f, out_f, w0, w1, b0, b1, keep_prob, w_std, b_std in _LAYER_SPECS:
+        mask = rng.random((count, out_f, in_f)) < keep_prob
+        empty_rows = ~mask.any(axis=2)
+        if empty_rows.any():
+            r_idx, c_idx = np.nonzero(empty_rows)
+            mask[r_idx, c_idx, rng.integers(0, in_f, size=r_idx.size)] = True
+        w_blk = rng.normal(0.0, w_std, size=(count, out_f, in_f)).astype(np.float32)
+        w_blk *= mask
+        w_all[:, w0:w1] = w_blk.reshape(count, out_f * in_f)
+        b_all[:, b0:b1] = rng.normal(0.0, b_std, size=(count, out_f)).astype(np.float32)
+    a_all = rng.integers(0, NUM_ACTIVATIONS, size=(count, NUM_HIDDEN), dtype=np.int64)
+    return _np_rows_to_dicts(
+        w_all,
+        b_all,
+        a_all,
+        parents_list=[[] for _ in range(count)],
+        ops_list=["random"] * count,
+    )
+
+
+def _np_crossover_and_mutate_batch(
+    pw: np.ndarray,
+    pb: np.ndarray,
+    pa: np.ndarray,
+    parent_ids: Sequence[int],
+    idx_a: np.ndarray,
+    idx_b: np.ndarray,
+    use_cross: np.ndarray,
+    mut_sigma: np.ndarray,
+    mut_rate: np.ndarray,
+    act_flip_rate: np.ndarray,
+) -> list[dict]:
+    n = int(idx_a.shape[0])
+    if n == 0:
+        return []
+    rng = _get_cppn_rng()
+    cw = pw[idx_a].copy()
+    cb = pb[idx_a].copy()
+    ca = pa[idx_a].copy()
+
+    cross_rows = np.nonzero(use_cross)[0]
+    if cross_rows.size > 0:
+        b_idx = idx_b[cross_rows]
+        for layer_i, (in_f, out_f, w0, w1, b0, b1, _kp, _ws, _bs) in enumerate(_LAYER_SPECS):
+            umask = rng.random((cross_rows.size, out_f)) < 0.5
+            wb_src = pw[b_idx, w0:w1].reshape(cross_rows.size, out_f, in_f)
+            wc_dst = cw[cross_rows, w0:w1].reshape(cross_rows.size, out_f, in_f)
+            cw[cross_rows, w0:w1] = np.where(umask[:, :, None], wb_src, wc_dst).reshape(cross_rows.size, out_f * in_f)
+            cb[cross_rows, b0:b1] = np.where(umask, pb[b_idx, b0:b1], cb[cross_rows, b0:b1])
+            if layer_i < 3:
+                ca[cross_rows, b0:b1] = np.where(umask, pa[b_idx, b0:b1], ca[cross_rows, b0:b1])
+
+    if np.any((mut_sigma > 0.0) & (mut_rate > 0.0)):
+        mr_col = mut_rate[:, None]
+        ms_col = mut_sigma[:, None]
+        w_mask = rng.random((n, NUM_WEIGHTS)) < mr_col
+        if w_mask.any():
+            cw += (w_mask * rng.standard_normal((n, NUM_WEIGHTS)).astype(np.float32)) * ms_col
+            np.clip(cw, -6.0, 6.0, out=cw)
+        b_mask = rng.random((n, NUM_BIASES)) < mr_col
+        if b_mask.any():
+            cb += (b_mask * rng.standard_normal((n, NUM_BIASES)).astype(np.float32)) * (ms_col * 0.6)
+            np.clip(cb, -4.0, 4.0, out=cb)
+
+    if np.any(act_flip_rate > 0.0):
+        flip_mask = rng.random((n, NUM_HIDDEN)) < act_flip_rate[:, None]
+        if flip_mask.any():
+            ca[flip_mask] = rng.integers(0, NUM_ACTIVATIONS, size=int(flip_mask.sum()), dtype=np.int64)
+
+    parents_list: list[list[int]] = []
+    ops_list: list[str] = []
+    ia_list = idx_a.tolist()
+    ib_list = idx_b.tolist()
+    uc_list = use_cross.tolist()
+    for i in range(n):
+        pid_a = parent_ids[ia_list[i]]
+        pid_b = parent_ids[ib_list[i]]
+        uc = bool(uc_list[i])
+        parents_list.append([pid_a] if (not uc or pid_a == pid_b) else [pid_a, pid_b])
+        ops_list.append("crossover" if uc else "mutation")
+
+    return _np_rows_to_dicts(cw, cb, ca, parents_list=parents_list, ops_list=ops_list)
+
+
 def create_random_population(pop_size: int = POPULATION_SIZE) -> list[dict]:
-    """Generate `pop_size` fresh random PyTorch CPPN genomes."""
-    return [CPPN.random().to_dict() for _ in range(pop_size)]
+    """Generate `pop_size` fresh random CPPN genomes (vectorized NumPy)."""
+    return _np_random_cppns(int(pop_size))
 
 
 def _sample_parents_batch(
@@ -320,15 +469,16 @@ def _sample_parents_batch(
     if len(pool) == 1:
         only = pool[0]
         return [(only, only, False) for _ in range(num_children)]
-    fitnesses = torch.tensor([float(scores[i]) for i in pool], dtype=torch.float32)
-    picked = parent_select_tournament(
-        fitnesses,
-        num_children=num_children,
-        num_parents_per_child=num_parents_per_child,
-        tournament_size=min(max_tournament_size, len(pool)),
-    )
+    k = min(max_tournament_size, len(pool))
+    fit = np.asarray([float(scores[i]) for i in pool], dtype=np.float32)
+    rng = _get_cppn_rng()
+    # Vectorized tournament selection matching parent_select_tournament semantics
+    cands = rng.integers(0, len(pool), size=(num_children, num_parents_per_child, k))
+    cand_fits = fit[cands]
+    best_pos = np.argmax(cand_fits, axis=2)
+    picked = np.take_along_axis(cands, best_pos[:, :, None], axis=2)[:, :, 0]
     clamped_rate = max(0.0, min(1.0, float(crossover_rate)))
-    cross_flags = (torch.rand(num_children) < clamped_rate).tolist()
+    cross_flags = (rng.random(num_children) < clamped_rate).tolist()
     pairs = picked.tolist()
     return [
         (pool[int(pair[0])], pool[int(pair[1])], bool(use_c))
@@ -362,16 +512,22 @@ def _evolve_population_slots(
     max_neutral_immigrants: int = 3,
     neutral_breed_mut_rate: float = 0.26,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]], int]:
-    """Generate fixed next-gen slots (elites/immigrants) and bred brood groups.
-
-    Implements Tackett & Carmi (1994) brood selection when `brood_size > 1`: each
-    bred slot produces `brood_size` distinct offspring sharing the same parent(s)
-    so an extra selection phase can choose the strongest sibling.
-    """
+    """Generate fixed next-gen slots (elites/immigrants) and bred brood groups (vectorized NumPy)."""
     eff_brood = max(MIN_BROOD_SIZE, min(MAX_BROOD_SIZE, int(brood_size)))
-    parents = [CPPN.from_dict(g) for g in genome_dicts]
+    raw_parents = list(genome_dicts)
+    n_parents = len(raw_parents)
+    parent_ids = [int(g["id"]) for g in raw_parents]
+    if n_parents > 0:
+        pw = np.asarray([g["weights"] for g in raw_parents], dtype=np.float32)
+        pb = np.asarray([g["biases"] for g in raw_parents], dtype=np.float32)
+        pa = np.asarray([g["activations"] for g in raw_parents], dtype=np.int64)
+    else:
+        pw = np.empty((0, NUM_WEIGHTS), dtype=np.float32)
+        pb = np.empty((0, NUM_BIASES), dtype=np.float32)
+        pa = np.empty((0, NUM_HIDDEN), dtype=np.int64)
+
     ranked = sorted(
-        range(len(parents)),
+        range(n_parents),
         key=lambda i: (-scores[i], -up_counts[i], i),
     )
 
@@ -385,47 +541,27 @@ def _evolve_population_slots(
     else:
         target_elites = min(max(1, round(pop_size * clamped_elite_frac)), pop_size - 1)
 
-    def _clone_elite(src: CPPN) -> CPPN:
-        elite = CPPN.from_dict(src.to_dict())
-        elite.genome_id = _alloc_genome_id()
-        elite.uuid = alloc_short_uuid()
-        elite.parents = [src.genome_id]
-        elite.op = "elite"
-        return elite
+    def _clone_elite_dict(src: dict) -> dict:
+        return {
+            "id": _alloc_genome_id(),
+            "uuid": alloc_short_uuid(),
+            "parents": [int(src["id"])],
+            "op": "elite",
+            "weights": list(src["weights"]),
+            "biases": list(src["biases"]),
+            "activations": list(src["activations"]),
+        }
 
     fixed: list[dict[str, object]] = []
     broods: list[dict[str, object]] = []
     slot_idx = 0
 
-    def _emit_bred_slot(idx_a: int, idx_b: int, use_cross: bool, **mut_kw: object) -> None:
-        nonlocal slot_idx
-        candidates = [
-            CPPN.crossover_and_mutate(
-                parents[idx_a],
-                parents[idx_b],
-                use_crossover=use_cross,
-                **mut_kw,  # type: ignore[arg-type]
-            ).to_dict()
-            for _ in range(eff_brood)
-        ]
-        if eff_brood > 1:
-            parent_ids = (
-                [parents[idx_a].genome_id, parents[idx_b].genome_id]
-                if use_cross and parents[idx_a].genome_id != parents[idx_b].genome_id
-                else [parents[idx_a].genome_id]
-            )
-            broods.append({
-                "slot": slot_idx,
-                "parents": parent_ids,
-                "op": "crossover" if use_cross else "mutation",
-                "candidates": candidates,
-            })
-        else:
-            fixed.append({"slot": slot_idx, "genome": candidates[0]})
-        slot_idx += 1
+    # Batch specs for vectorized crossover/mutation across all bred slots + neutral seed immigrant
+    breed_slots: list[tuple[int, int, int, bool, float, float, float]] = []
+    random_slots: list[int] = []
+    single_mut_slots: list[tuple[int, int, float, float, float]] = []
 
     if liked:
-        # Keep at least target_elites, and avoid dropping tied top-scorers by index bias.
         top_key = (scores[liked[0]], up_counts[liked[0]])
         top_tied_count = sum(1 for i in liked if (scores[i], up_counts[i]) == top_key)
         max_tie_elites = max(target_elites, pop_size // 2)
@@ -435,7 +571,7 @@ def _evolve_population_slots(
             else 0
         )
         for e_idx in range(num_elites):
-            fixed.append({"slot": slot_idx, "genome": _clone_elite(parents[liked[e_idx]]).to_dict()})
+            fixed.append({"slot": slot_idx, "genome": _clone_elite_dict(raw_parents[liked[e_idx]])})
             slot_idx += 1
 
         num_immigrants = min(max_liked_immigrants, max(0, (pop_size - num_elites) // liked_immigrant_divisor))
@@ -443,39 +579,36 @@ def _evolve_population_slots(
         sampled_liked = _sample_parents_batch(liked, scores, num_breed, crossover_rate=clamped_crossover)
 
         for breed_i, (idx_a, idx_b, use_cross) in enumerate(sampled_liked):
-            # Alternate between fine local polishers (keep silhouette) and broader explorers
             is_fine = (breed_i % 2 == 0)
-            _emit_bred_slot(
+            breed_slots.append((
+                slot_idx,
                 idx_a,
                 idx_b,
                 use_cross,
-                mut_sigma=mut_sigma * (fine_sigma_scale if is_fine else broad_sigma_scale),
-                mut_rate=fine_mut_rate if is_fine else broad_mut_rate,
-                act_flip_rate=fine_act_flip_rate if is_fine else broad_act_flip_rate,
-            )
+                mut_sigma * (fine_sigma_scale if is_fine else broad_sigma_scale),
+                fine_mut_rate if is_fine else broad_mut_rate,
+                fine_act_flip_rate if is_fine else broad_act_flip_rate,
+            ))
+            slot_idx += 1
 
         neutral_only = [i for i in ranked if scores[i] == 0]
         for imm in range(num_immigrants):
             if imm == 0 and neutral_only:
-                pick = int(torch.randint(0, len(neutral_only), (1,)).item())
-                seed_parent = parents[neutral_only[pick]]
-                imm_genome = CPPN.crossover_and_mutate(
-                    seed_parent,
-                    seed_parent,
-                    use_crossover=False,
-                    mut_sigma=mut_sigma * neutral_seed_sigma_scale,
-                    mut_rate=neutral_seed_mut_rate,
-                    act_flip_rate=neutral_seed_act_flip_rate,
-                ).to_dict()
+                pick = int(_get_cppn_rng().integers(0, len(neutral_only)))
+                single_mut_slots.append((
+                    slot_idx,
+                    neutral_only[pick],
+                    mut_sigma * neutral_seed_sigma_scale,
+                    neutral_seed_mut_rate,
+                    neutral_seed_act_flip_rate,
+                ))
             else:
-                imm_genome = CPPN.random().to_dict()
-            fixed.append({"slot": slot_idx, "genome": imm_genome})
+                random_slots.append(slot_idx)
             slot_idx += 1
     elif neutral_or_better:
-        # Only dislikes or 0-ties were cast: preserve top non-disliked elites before breeding away.
         num_elites = min(len(neutral_or_better), target_elites) if target_elites > 0 else 0
         for e_idx in range(num_elites):
-            fixed.append({"slot": slot_idx, "genome": _clone_elite(parents[neutral_or_better[e_idx]]).to_dict()})
+            fixed.append({"slot": slot_idx, "genome": _clone_elite_dict(raw_parents[neutral_or_better[e_idx]])})
             slot_idx += 1
         num_immigrants = min(max_neutral_immigrants, max(0, (pop_size - num_elites) // neutral_immigrant_divisor))
         num_breed = max(0, pop_size - num_elites - num_immigrants)
@@ -486,15 +619,85 @@ def _evolve_population_slots(
             crossover_rate=clamped_crossover,
         )
         for idx_a, idx_b, use_cross in sampled_neutral:
-            _emit_bred_slot(idx_a, idx_b, use_cross, mut_sigma=mut_sigma, mut_rate=neutral_breed_mut_rate)
+            breed_slots.append((
+                slot_idx,
+                idx_a,
+                idx_b,
+                use_cross,
+                mut_sigma,
+                neutral_breed_mut_rate,
+                0.08,
+            ))
+            slot_idx += 1
         while slot_idx < pop_size:
-            fixed.append({"slot": slot_idx, "genome": CPPN.random().to_dict()})
+            random_slots.append(slot_idx)
             slot_idx += 1
     else:
         while slot_idx < pop_size:
-            fixed.append({"slot": slot_idx, "genome": CPPN.random().to_dict()})
+            random_slots.append(slot_idx)
             slot_idx += 1
 
+    # Materialize all bred slots in one vectorized batch
+    if breed_slots or single_mut_slots:
+        ia_list: list[int] = []
+        ib_list: list[int] = []
+        uc_list: list[bool] = []
+        ms_list: list[float] = []
+        mr_list: list[float] = []
+        af_list: list[float] = []
+        for _s, a, b, uc, ms, mr, af in breed_slots:
+            for _ in range(eff_brood):
+                ia_list.append(a)
+                ib_list.append(b)
+                uc_list.append(uc)
+                ms_list.append(ms)
+                mr_list.append(mr)
+                af_list.append(af)
+        for _s, a, ms, mr, af in single_mut_slots:
+            ia_list.append(a)
+            ib_list.append(a)
+            uc_list.append(False)
+            ms_list.append(ms)
+            mr_list.append(mr)
+            af_list.append(af)
+
+        children = _np_crossover_and_mutate_batch(
+            pw,
+            pb,
+            pa,
+            parent_ids,
+            np.asarray(ia_list, dtype=np.int64),
+            np.asarray(ib_list, dtype=np.int64),
+            np.asarray(uc_list, dtype=np.bool_),
+            np.asarray(ms_list, dtype=np.float32),
+            np.asarray(mr_list, dtype=np.float32),
+            np.asarray(af_list, dtype=np.float32),
+        )
+        offset = 0
+        for s_idx, a, b, uc, _ms, _mr, _af in breed_slots:
+            cands = children[offset : offset + eff_brood]
+            offset += eff_brood
+            if eff_brood > 1:
+                pid_a, pid_b = parent_ids[a], parent_ids[b]
+                p_ids = [pid_a, pid_b] if (uc and pid_a != pid_b) else [pid_a]
+                broods.append({
+                    "slot": s_idx,
+                    "parents": p_ids,
+                    "op": "crossover" if uc else "mutation",
+                    "candidates": cands,
+                })
+            else:
+                fixed.append({"slot": s_idx, "genome": cands[0]})
+        for s_idx, _a, _ms, _mr, _af in single_mut_slots:
+            fixed.append({"slot": s_idx, "genome": children[offset]})
+            offset += 1
+
+    if random_slots:
+        rand_genomes = _np_random_cppns(len(random_slots))
+        for s_idx, g in zip(random_slots, rand_genomes):
+            fixed.append({"slot": s_idx, "genome": g})
+
+    fixed.sort(key=lambda item: int(item["slot"]))
     top_score = scores[ranked[0]] if ranked else 0
     return fixed, broods, top_score
 

@@ -6,7 +6,8 @@ import threading
 import time
 
 import nimporter_plus  # noqa: F401 - registers Nim import hook
-from django.db import close_old_connections
+from django.db import close_old_connections, transaction
+from django.utils import timezone as dj_timezone
 
 from direct_evolution_together import mummy_ws
 from direct_evolution_together._utils import compact_json as _compact_json, rename_legacy_keys
@@ -550,21 +551,42 @@ def seed_from_db(default_pop_size: int | None = None, default_max_votes: int | N
 
 
 def flush_room_states() -> int:
-    """Drain dirty room evolution snapshots from Mummy and persist them via Django ORM."""
-    raw = mummy_ws.drain_dirty_room_states()
-    if not raw or raw == "[]":
-        return 0
-    items = json.loads(raw)
+    """Drain dirty room evolution snapshots from Mummy and persist them atomically via Django ORM."""
+    if hasattr(mummy_ws, "drain_dirty_room_states_raw"):
+        raw_pairs = mummy_ws.drain_dirty_room_states_raw()
+        if not raw_pairs:
+            return 0
+        items = [{"room": str(pair[0]), "state_json": str(pair[1])} for pair in raw_pairs if len(pair) >= 2]
+    else:
+        raw = mummy_ws.drain_dirty_room_states()
+        if not raw or raw == "[]":
+            return 0
+        items = json.loads(raw)
     if not items:
         return 0
 
-    with SQLITE_SYNC_LOCK:
-        close_old_connections()
-        for item in items:
-            RoomEvolutionState.objects.update_or_create(
-                room=item["room"],
-                defaults={"state_json": item["state_json"]},
-            )
+    try:
+        with SQLITE_SYNC_LOCK:
+            close_old_connections()
+            with transaction.atomic():
+                now_ts = dj_timezone.now()
+                objs = [
+                    RoomEvolutionState(room=item["room"], state_json=item["state_json"], updated_at=now_ts)
+                    for item in items
+                ]
+                RoomEvolutionState.objects.bulk_create(
+                    objs,
+                    update_conflicts=True,
+                    unique_fields=["room"],
+                    update_fields=["state_json", "updated_at"],
+                )
+    except Exception:
+        if hasattr(mummy_ws, "requeue_dirty_rooms"):
+            try:
+                mummy_ws.requeue_dirty_rooms([item["room"] for item in items])
+            except Exception:
+                pass
+        raise
     return len(items)
 
 

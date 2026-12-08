@@ -172,6 +172,9 @@ class CompiledPopuloraPolicy:
             self.l0 = merge("l0", has_bias=False)
             self.l1 = merge("l1", has_bias=False)
             self.head = merge("head", has_bias=False)
+            self._pad0 = np.ones((int(self.l0[0].shape[1]),), dtype=np.float32)
+            self._pad1 = np.ones((int(self.l1[0].shape[1]),), dtype=np.float32)
+            self._pad2 = np.ones((int(self.head[0].shape[1]),), dtype=np.float32)
             self.init_mem = np.zeros(hidden_dim, dtype=np.float32)
         elif self.arch == "mlp":
             self.enc0 = merge("encoder.0", hidden_dim, obs_dim, True)
@@ -201,9 +204,14 @@ class CompiledPopuloraPolicy:
         x = np.asarray(obs, dtype=np.float32)
 
         if self.arch == "weight_only_mlp":
-            h0 = np.maximum(0.0, _linear(self.l0, np.concatenate((x, self._ones))))
-            h1 = np.maximum(0.0, _linear(self.l1, np.concatenate((h0, self._ones))))
-            out = _linear(self.head, np.concatenate((h1, self._ones)))
+            self._pad0[:-1] = x
+            h0 = self.l0[0] @ self._pad0
+            np.maximum(h0, 0.0, out=h0)
+            self._pad1[:-1] = h0
+            h1 = self.l1[0] @ self._pad1
+            np.maximum(h1, 0.0, out=h1)
+            self._pad2[:-1] = h1
+            out = self.head[0] @ self._pad2
             return np.tanh(out) if self.squash_output else out
 
         if self.arch == "mlp":

@@ -524,8 +524,8 @@ def submit_eval_attestations(
                             or (status != "verified" and entry.get("trust") != existing_payload.get("trust"))
                         )
 
-                    atts_json = json.dumps(attestations)
-                    payload_json = json.dumps(entry)
+                    atts_json = json.dumps(attestations, separators=(",", ":"))
+                    payload_json = json.dumps(entry, separators=(",", ":"))
                     if row is None:
                         created = ExternalEvalResult(
                             room=room,
@@ -568,6 +568,14 @@ def submit_eval_attestations(
                         seed_contrib=contrib,
                         submission_count=len(parsed_batch),
                     )
+                # Keep SQLite bounded: prune stale eval rows older than 3 generations behind
+                if generation >= 4 and new_rows:
+                    ExternalEvalResult.objects.filter(
+                        room=room,
+                        goal=goal,
+                        island_id=eff_island,
+                        generation__lt=generation - 3,
+                    ).delete()
             break
         except OperationalError as exc:
             if "locked" not in str(exc).lower() or attempt == max_db_retries - 1:

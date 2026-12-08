@@ -1,6 +1,6 @@
 ## Mummy WebSocket server and room evolution state engine for direct-evolution-together.
 
-import std/[algorithm, atomics, hashes, json, locks, math, os, sets, strutils, sysrand, tables, times]
+import std/[algorithm, atomics, cpuinfo, hashes, json, locks, math, os, sets, strutils, sysrand, tables, times]
 import mummy, mummy/routers
 import nimpy
 import zippy
@@ -154,6 +154,7 @@ type
     username: string
     cid: string
     upgrade_seq: uint64
+    created_at_ms: int64
     is_reconnect: bool
     initial_goal: string
     initial_task: string
@@ -177,6 +178,7 @@ type
     upgrade_seq: uint64
     last_seen_ms: int64
     last_ping_ms: int64
+    last_cursor_ms: int64
     vote_timestamps_ms: seq[int64]
     gzip: bool
     can_evolve_now: bool
@@ -205,7 +207,7 @@ type
     ## Per-brood selection: WebSocket -> candidate index (0 ..< candidates_json.len).
     votes: Table[WebSocket, int]
 
-  GoalPopulation = object
+  GoalPopulation = ref object
     name: string
     room_name: string
     task: string
@@ -248,7 +250,7 @@ type
     migrants_received: int
     pending_immigrants: int
 
-  RoomEvolution = object
+  RoomEvolution = ref object
     goal_order: seq[string]
     goals: Table[string, GoalPopulation]
     pending_creates: HashSet[string]
@@ -471,6 +473,7 @@ var
   dirty_rooms: HashSet[string]
   dirty_islands: HashSet[IslandKey]
   last_evict_sweep_ms: int64 = 0
+  last_client_sweep_ms: int64 = 0
   pending_saves: seq[PendingPersist]
   pending_evo_jobs: seq[EvoJob]
   admin_password = ""
@@ -2713,7 +2716,7 @@ proc client_uses_gzip(ws: WebSocket): bool {.gcsafe.} =
 
 proc compress_payload(payload: string): string {.gcsafe.} =
   try:
-    result = compress(payload, DefaultCompression, df_gzip)
+    result = compress(payload, BestSpeed, df_gzip)
   except CatchableError:
     result = ""
 
@@ -3028,6 +3031,7 @@ proc upgrade_handler(request: Request) {.gcsafe.} =
       username: username,
       cid: cid,
       upgrade_seq: seq_num,
+      created_at_ms: now_ms(),
       is_reconnect: is_reconnect,
       initial_goal: initial_goal,
       initial_task: initial_task,
@@ -3496,25 +3500,39 @@ proc handle_cursor(ws: WebSocket; payload: JsonNode) {.gcsafe.} =
 
   with_state_lock:
     if ws in clients:
-      let info = clients[ws]
-      let target_goal = if goal_name.len > 0: goal_name else: info.active_goal
+      let now = now_ms()
+      if visible and clients[ws].last_cursor_ms > 0 and now - clients[ws].last_cursor_ms < 28'i64:
+        return
+      clients[ws].last_cursor_ms = now
+      let info_room = clients[ws].room
+      let info_username = clients[ws].username
+      let info_active_goal = clients[ws].active_goal
+      let info_active_island = clients[ws].active_island
+      let target_goal = if goal_name.len > 0: goal_name else: info_active_goal
       let is_arch =
-        info.room in room_evolution and
-        target_goal in room_evolution[info.room].goals and
-        room_evolution[info.room].goals[target_goal].is_archipelago()
+        info_room in room_evolution and
+        target_goal in room_evolution[info_room].goals and
+        room_evolution[info_room].goals[target_goal].is_archipelago()
       let node = %*{
         "type": "cursor",
-        "username": info.username,
+        "username": info_username,
         "x": x,
         "y": y,
         "visible": visible,
         "goal": goal_name,
       }
       if is_arch:
-        node["island_id"] = %info.active_island
-        other_targets = zone_targets_locked(info.room, target_goal, info.active_island, ws, has_exclude = true)
+        node["island_id"] = %info_active_island
+        other_targets = zone_targets_locked(info_room, target_goal, info_active_island, ws, has_exclude = true)
       else:
-        other_targets = room_targets(info.room, ws, has_exclude = true)
+        other_targets = @[]
+        if info_room in rooms:
+          for peer in rooms[info_room]:
+            if peer == ws: continue
+            if peer in clients:
+              let pg = clients[peer].active_goal
+              if target_goal.len == 0 or pg.len == 0 or pg == target_goal:
+                other_targets.add(peer)
       cursor_payload = $node
       valid = true
 
@@ -3862,17 +3880,44 @@ proc handle_lineage_request(ws: WebSocket; payload: JsonNode; full: bool) {.gcsa
       let resolved = resolve_client_goal_target_locked(info.room, goal_name, info, req_island)
       if resolved.ok:
         let goal = resolved.target
-        let lineage_payload = lineage_payload_node(goal, full = full)
-        let resp_node = %*{
-          "type": if full: "lineage_all" else: "lineage_active",
-          "goal": goal_name,
-          "generation": goal.generation,
-          "lineage": lineage_payload.lineage,
-          "lineage_total": lineage_payload.total,
-        }
+        var raw_lineage = ""
+        var total = goal.lineage_total
+        if full:
+          if goal.lineage_json.len > 0:
+            raw_lineage = goal.lineage_json
+            if total <= 0:
+              let parsed_n = lineage_payload_node(goal, full = true)
+              raw_lineage = $parsed_n.lineage
+              total = parsed_n.total
+          else:
+            let parsed_n = lineage_payload_node(goal, full = true)
+            raw_lineage = $parsed_n.lineage
+            total = parsed_n.total
+        else:
+          if goal.lean_lineage_json.len > 0:
+            raw_lineage = goal.lean_lineage_json
+          else:
+            let fallback = compute_lean_lineage(goal.lineage_json, goal.genomes_json, goal.generation)
+            raw_lineage = fallback.lean_json
+            total = fallback.total
+        if raw_lineage.len == 0:
+          raw_lineage = "[]"
+        let msg_type = if full: "lineage_all" else: "lineage_active"
+        response = new_string_of_cap(raw_lineage.len + 128)
+        response.add("""{"type":"""")
+        response.add(msg_type)
+        response.add("""","goal":""")
+        response.add(escape_json(goal_name))
+        response.add(""","generation":""")
+        response.add($goal.generation)
+        response.add(""","lineage":""")
+        response.add(raw_lineage)
+        response.add(""","lineage_total":""")
+        response.add($total)
         if resolved.is_arch:
-          resp_node["island_id"] = %resolved.iid
-        response = $resp_node
+          response.add(""","island_id":""")
+          response.add($resolved.iid)
+        response.add("}")
   if response.len > 0:
     send_payload(ws, response)
 
@@ -4593,7 +4638,8 @@ proc ticker_thread_proc(unused: int) {.thread.} =
               continue
             var goal = evo.goals[g_name]
             if goal.is_archipelago():
-              # ONLY scan hot/loaded islands (never O(K) cold islands every 40ms!)
+              if goal.hot_island_ids.len == 0:
+                continue
               var hot_keys: seq[int] = @[]
               for iid in goal.hot_island_ids:
                 hot_keys.add(iid)
@@ -4606,32 +4652,44 @@ proc ticker_thread_proc(unused: int) {.thread.} =
                     now - inst.evolving_started_at_ms >= cfg.evolve_watchdog_ms):
                   let zt = zone_targets_locked(room, g_name, iid)
                   if tick_goal_instance_locked(room, inst, zt, now, outbox):
-                    # Re-fetch goal in case finalize_brood_locked updated arch in place
                     goal = evo.goals[g_name]
                     if ikey in island_zones:
                       set_zone_locked(room, goal, iid, inst)
                       goal.sync_island_summary_from_instance(iid, inst, now)
-                      evo.goals[g_name] = goal
             else:
-              let targets = room_targets(room)
-              if tick_goal_instance_locked(room, goal, targets, now, outbox):
-                evo.goals[g_name] = goal
+              if (not goal.evolving and goal.countdown_ends_at_ms > 0 and now >= goal.countdown_ends_at_ms) or
+                 (goal.evolving and cfg.evolve_watchdog_ms > 0 and goal.evolving_started_at_ms > 0 and
+                  now - goal.evolving_started_at_ms >= cfg.evolve_watchdog_ms):
+                let targets = room_targets(room)
+                discard tick_goal_instance_locked(room, goal, targets, now, outbox)
 
         if now - last_evict_sweep_ms >= evict_sweep_interval_ms:
           last_evict_sweep_ms = now
           evict_cold_islands_locked(now)
+          if pending_upgrades.len > 0:
+            var dead_pending: seq[WebSocket] = @[]
+            for pws, pinfo in pending_upgrades.pairs:
+              if pinfo.created_at_ms > 0 and now - pinfo.created_at_ms >= 15_000'i64:
+                dead_pending.add(pws)
+            for pws in dead_pending:
+              pending_upgrades.del(pws)
 
-        for ws, cinfo in clients:
-          if cfg.stale_timeout_ms > 0 and cinfo.last_seen_ms > 0 and
-            now - cinfo.last_seen_ms >= cfg.stale_timeout_ms:
-            stale_ws.add(ws)
-          elif cfg.ping_interval_ms > 0 and now - cinfo.last_ping_ms >= cfg.ping_interval_ms:
-            ping_ws.add(ws)
-        for pws in ping_ws:
-          if pws in clients:
-            clients[pws].last_ping_ms = now
-        for sws in stale_ws:
-          discard evict_client_locked(sws, now, outbox)
+        var min_t = 1000'i64
+        if cfg.stale_timeout_ms > 0:
+          min_t = min(min_t, max(40'i64, cfg.stale_timeout_ms div 4))
+        if cfg.ping_interval_ms > 0:
+          min_t = min(min_t, max(40'i64, cfg.ping_interval_ms div 4))
+        if now - last_client_sweep_ms >= min_t:
+          last_client_sweep_ms = now
+          for ws, cinfo in clients.mpairs:
+            if cfg.stale_timeout_ms > 0 and cinfo.last_seen_ms > 0 and
+              now - cinfo.last_seen_ms >= cfg.stale_timeout_ms:
+              stale_ws.add(ws)
+            elif cfg.ping_interval_ms > 0 and now - cinfo.last_ping_ms >= cfg.ping_interval_ms:
+              cinfo.last_ping_ms = now
+              ping_ws.add(ws)
+          for sws in stale_ws:
+            discard evict_client_locked(sws, now, outbox)
 
       for pws in ping_ws:
         pws.send("", Ping)
@@ -5345,7 +5403,14 @@ proc serve_thread_proc(args: tuple[host: string, port: int]) {.thread.} =
       router.post("/internal/sim-progress", internal_sim_progress_handler)
       router.post("/internal/goal-reset", internal_goal_reset_handler)
       router.post("/internal/room-clear", internal_room_clear_handler)
-      srv = new_server(router, websocket_handler, log_handler = quiet_logger)
+      let eff_workers = min(max(countProcessors() * 2, 4), 16)
+      srv = new_server(
+        router,
+        websocket_handler,
+        log_handler = quiet_logger,
+        workerThreads = eff_workers,
+        maxBodyLen = 64 * 1024 * 1024,
+      )
       with_lock ready_lock:
         server_ptr = srv
         server_ready.store(true, mo_release)
@@ -6224,6 +6289,24 @@ proc get_room_goal_pop_sizes*(room: string): string {.exportpy.} =
 proc has_room_evolution*(room: string): bool {.exportpy.} =
   with_state_lock:
     result = room in room_evolution and not room_evolution[room].initializing
+
+proc drain_dirty_room_states_raw*(): seq[seq[string]] {.exportpy.} =
+  ## Zero-double-escaping raw drain returning `[room, state_json]` pairs.
+  result = @[]
+  with_state_lock:
+    if dirty_rooms.len == 0:
+      return
+    for room in dirty_rooms:
+      if room in room_evolution and not room_evolution[room].initializing:
+        result.add(@[room, serialize_room_evolution(room_evolution[room])])
+    dirty_rooms.clear()
+
+proc requeue_dirty_rooms*(rooms_list: seq[string]) {.exportpy.} =
+  ## Re-mark rooms dirty if SQLite persistence failed so state is never dropped.
+  with_state_lock:
+    for room in rooms_list:
+      if room in room_evolution and not room_evolution[room].initializing:
+        dirty_rooms.incl(room)
 
 proc drain_dirty_room_states*(): string {.exportpy.} =
   var arr = new_j_array()

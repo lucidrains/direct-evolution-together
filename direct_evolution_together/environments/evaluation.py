@@ -179,10 +179,9 @@ def attach_halfcheetah_geoms(rollout: dict[str, object]) -> dict[str, object]:
             row.extend([round(float(mat[k]), 4) for k in range(9)])
         geom_poses.append(row)
 
-    out = dict(rollout)
-    out["geom_specs"] = geom_specs
-    out["geom_poses"] = geom_poses
-    return out
+    rollout["geom_specs"] = geom_specs
+    rollout["geom_poses"] = geom_poses
+    return rollout
 
 
 def evaluate_control_batch(

@@ -106,8 +106,13 @@ def cartpole_rollout(
         )
         u = float(substrate.forward(weights, biases, obs)[0])
         next_state, force, terminated = cartpole_step(state, u)
-        forces.append(force)
-        states.append(next_state)
+        forces.append(round(float(force), 6))
+        states.append((
+            round(float(next_state[0]), 6),
+            round(float(next_state[1]), 6),
+            round(float(next_state[2]), 6),
+            round(float(next_state[3]), 6),
+        ))
         abs_x_sum += abs(x)
         abs_theta_sum += abs(theta)
         state = next_state

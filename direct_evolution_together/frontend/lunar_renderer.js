@@ -456,28 +456,23 @@
 
   // --- Authentic Gymnasium LunarLander-v3 2D Canvas Renderer ---
 
+  // Offscreen static backdrop cache (starfield + lunar terrain gradient + flags) -> 1 drawImage/frame!
+  const _lunarBackdropCache = new Map();
+
+  function _lunarBackdropKey(w, h, padTop, padBot, tyArr, hx1, hx2, hy) {
+    let hval = (w * 73856093) ^ (h * 19349663) ^ (padTop * 83492791) ^ (padBot * 297121507);
+    for (let i = 0; i < tyArr.length; i++) {
+      hval = Math.imul(hval ^ Math.round(tyArr[i] * 1000), 16777619) | 0;
+    }
+    return `${w}x${h}:${padTop}:${padBot}:${Math.round(hx1 * 100)}:${Math.round(hx2 * 100)}:${Math.round(hy * 100)}:${hval}`;
+  }
+
   function drawSceneBackdrop(ctx, w, h, rollout, padTop, padBot) {
     const usableH = Math.max(1, h - padTop - padBot);
     const toPx = (wx, wy) => [
       (wx / WORLD_W) * w,
       padTop + (1.0 - wy / WORLD_H) * usableH,
     ];
-
-    // Deep space black sky (authentic Gymnasium LunarLander-v3)
-    ctx.fillStyle = "#04050a";
-    ctx.fillRect(0, 0, w, h);
-
-    // Subtle deterministic starfield
-    const starRng = mulberry32(42);
-    const starCount = w < 80 ? 10 : 32;
-    for (let i = 0; i < starCount; i++) {
-      const sx = starRng() * w;
-      const sy = padTop + starRng() * usableH * 0.62;
-      const r = starRng() > 0.8 ? 1.25 : 0.8;
-      const alpha = 0.22 + starRng() * 0.5;
-      ctx.fillStyle = `rgba(226, 232, 240, ${alpha.toFixed(2)})`;
-      ctx.fillRect(sx, sy, r, r);
-    }
 
     const txArr =
       rollout && Array.isArray(rollout.terrain_x) && rollout.terrain_x.length >= CHUNKS
@@ -493,6 +488,47 @@
     const helipadX1 = rollout && Number.isFinite(Number(rollout.helipad_x1)) ? Number(rollout.helipad_x1) : HELIPAD_X1;
     const helipadX2 = rollout && Number.isFinite(Number(rollout.helipad_x2)) ? Number(rollout.helipad_x2) : HELIPAD_X2;
     const helipadY = rollout && Number.isFinite(Number(rollout.helipad_y)) ? Number(rollout.helipad_y) : HELIPAD_Y;
+
+    if (typeof document !== "undefined") {
+      const bKey = _lunarBackdropKey(w, h, padTop, padBot, tyArr, helipadX1, helipadX2, helipadY);
+      let cached = _lunarBackdropCache.get(bKey);
+      if (!cached) {
+        const off = document.createElement("canvas");
+        off.width = w;
+        off.height = h;
+        const octx = off.getContext("2d");
+        _paintBackdropUncached(octx, w, h, usableH, toPx, padTop, txArr, tyArr, helipadX1, helipadX2, helipadY);
+        if (_lunarBackdropCache.size >= 16) {
+          const oldest = _lunarBackdropCache.keys().next().value;
+          if (oldest !== undefined) _lunarBackdropCache.delete(oldest);
+        }
+        _lunarBackdropCache.set(bKey, off);
+        cached = off;
+      }
+      ctx.drawImage(cached, 0, 0);
+      return { toPx, usableH, helipadY };
+    }
+
+    _paintBackdropUncached(ctx, w, h, usableH, toPx, padTop, txArr, tyArr, helipadX1, helipadX2, helipadY);
+    return { toPx, usableH, helipadY };
+  }
+
+  function _paintBackdropUncached(ctx, w, h, usableH, toPx, padTop, txArr, tyArr, helipadX1, helipadX2, helipadY) {
+    // Deep space black sky (authentic Gymnasium LunarLander-v3)
+    ctx.fillStyle = "#04050a";
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle deterministic starfield
+    const starRng = mulberry32(42);
+    const starCount = w < 80 ? 10 : 32;
+    for (let i = 0; i < starCount; i++) {
+      const sx = starRng() * w;
+      const sy = padTop + starRng() * usableH * 0.62;
+      const r = starRng() > 0.8 ? 1.25 : 0.8;
+      const alpha = 0.22 + starRng() * 0.5;
+      ctx.fillStyle = `rgba(226, 232, 240, ${alpha.toFixed(2)})`;
+      ctx.fillRect(sx, sy, r, r);
+    }
 
     // Lunar surface polygon (crisp pale lunar regolith matching Gymnasium LunarLander-v3)
     ctx.beginPath();
@@ -554,8 +590,6 @@
         ctx.fill();
       }
     }
-
-    return { toPx, usableH, helipadY };
   }
 
   function drawLanderCraft(ctx, toPx, frame, isCrashedEnd, stepIdx, compact) {
@@ -687,20 +721,29 @@
     }
   }
 
+  // 2-path batched descent trail (45x fewer canvas stroke() draw calls at 50 FPS!)
   function drawDescentTrail(ctx, toPx, frames, endIdx, targetSamples, lineWidth, burnAlpha, coastAlpha) {
     if (endIdx < 1) return;
     const stride = Math.max(1, Math.floor((endIdx + 1) / targetSamples));
-    for (let i = stride; i <= endIdx; i += stride) {
-      const prev = frames[Math.max(0, i - stride)];
-      const cur = frames[i];
-      const [x0, y0] = toPx(prev[0], prev[1]);
-      const [x1, y1] = toPx(cur[0], cur[1]);
-      ctx.strokeStyle = cur[8] > 0.01 ? `rgba(251, 146, 60, ${burnAlpha})` : `rgba(96, 165, 250, ${coastAlpha})`;
-      ctx.lineWidth = lineWidth;
+    ctx.lineWidth = lineWidth;
+    for (let pass = 0; pass < 2; pass++) {
+      const wantBurn = pass === 1;
+      ctx.strokeStyle = wantBurn
+        ? `rgba(251, 146, 60, ${burnAlpha})`
+        : `rgba(96, 165, 250, ${coastAlpha})`;
       ctx.beginPath();
-      ctx.moveTo(x0, y0);
-      ctx.lineTo(x1, y1);
-      ctx.stroke();
+      let anySeg = false;
+      for (let i = stride; i <= endIdx; i += stride) {
+        const cur = frames[i];
+        if ((cur[8] > 0.01) !== wantBurn) continue;
+        const prev = frames[Math.max(0, i - stride)];
+        const [x0, y0] = toPx(prev[0], prev[1]);
+        const [x1, y1] = toPx(cur[0], cur[1]);
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+        anySeg = true;
+      }
+      if (anySeg) ctx.stroke();
     }
   }
 

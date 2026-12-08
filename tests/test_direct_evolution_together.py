@@ -970,10 +970,11 @@ def test_e2e_download_weights_reseed_new_room_and_evolve(client, monkeypatch):
             assert chat_evt["message"] == invite_msg
 
         page_html = client.get(room_data["url"]).content.decode()
+        app_js = client.get("/assets/app.js").content.decode("utf-8")
         assert "Petri Reseed" in page_html
         assert "seed-dropzone" in page_html
         assert "Seed (S)" in page_html
-        assert "appendLinkifiedText" in page_html
+        assert "appendLinkifiedText" in app_js
         assert "chat-link" in page_html
 
         # Step 5: Join the newly created room over WebSocket; verify Gen 0 has 2 seeded + 4 random = 6 total
@@ -1058,20 +1059,19 @@ def test_cartpole_substrate_js_python_parity_and_convergence():
     )
 
     # 1. Exact Python <-> JS physics, PRNG, and HyperNEAT substrate rollout parity
-    html_text = (
+    app_js_text = (
         Path(__file__).resolve().parent.parent
         / "direct_evolution_together"
-        / "templates"
-        / "direct_evolution_together"
-        / "index.html"
+        / "frontend"
+        / "app.js"
     ).read_text(encoding="utf-8")
-    p_start = html_text.index("function applyActivation(")
-    p_end = html_text.index("const controlEvalCache =")
+    p_start = app_js_text.index("function applyActivation(")
+    p_end = app_js_text.index("const controlEvalCache =")
     js_core = "\n".join(
         [
             "const genomeFingerprints = new WeakMap();",
             'function genomeFingerprint(g) { return String((g && g.id) || "g0"); }',
-            html_text[p_start:p_end],
+            app_js_text[p_start:p_end],
             """
             const input = JSON.parse(require("fs").readFileSync(0, "utf8"));
             const prng = mulberry32(input.seed);
@@ -1194,11 +1194,12 @@ def test_control_room_api_ws_quorum_zero_elitism_and_resume(client):
     from direct_evolution_together.environments import evaluate_control_genome
 
     page_html = client.get(room_data["url"]).content.decode()
+    app_css = client.get("/assets/app.css").content.decode("utf-8")
     assert "CartPole" in page_html
     assert "advance-round-btn" not in page_html
     assert "Evolve now" not in page_html
     assert '<footer class="site-footer">' in page_html
-    assert "justify-content: flex-end;" in page_html.split(".site-footer {", 1)[1].split("}", 1)[0]
+    assert "justify-content: flex-end;" in app_css.split(".site-footer {", 1)[1].split("}", 1)[0]
     footer_part = page_html.split('<footer class="site-footer">', 1)[1].split("</footer>", 1)[0]
     header_part = page_html.split("<header>", 1)[1].split("</header>", 1)[0]
     assert "Picbreeder" in footer_part
@@ -1888,39 +1889,40 @@ def test_vendored_mujoco_assets_and_network_viz_dag(client):
     )
     assert wasm_304.status_code == 304
 
-    # 2. Index template exposes local MuJoCo WASM URL, lazy/pooled loader, 3D GL canvas, & Network Inspector
+    # 2. Index template + externalized app.js/app.css expose local MuJoCo WASM URL, lazy/pooled loader, 3D GL canvas, & Network Inspector
     page_html = client.get("/").content.decode("utf-8")
+    app_js = client.get("/assets/app.js").content.decode("utf-8")
+    app_css = client.get("/assets/app.css").content.decode("utf-8")
     assert "/assets/vendor/mujoco/mujoco.js" in page_html
     assert "/assets/cppn_core.js" in page_html
-    assert "/assets/mujoco_gl.js" in page_html
-    assert "/assets/network_viz.js" in page_html
-    assert "ensureAssetScript" in page_html
-    assert "callSimWorkerPoolEval" in page_html
-    assert "scheduleLazyLineageThumbs" in page_html
+    assert "/assets/mujoco_gl.js" in app_js
+    assert "/assets/network_viz.js" in app_js
+    assert "ensureAssetScript" in app_js
+    assert "callSimWorkerPoolEval" in app_js
+    assert "scheduleLazyLineageThumbs" in app_js
     assert 'id="sim-mode-bar"' in page_html
     assert 'id="crowd-trust-pill"' in page_html
     assert 'id="det-crowd-config"' in page_html
-    assert 'bottom: 0;' in page_html and 'position: fixed;' in page_html
+    assert 'bottom: 0;' in app_css and 'position: fixed;' in app_css
     assert 'id="fs-view-tabs"' in page_html
     assert 'id="fs-network-panel"' in page_html
     assert 'id="fs-gl-canvas"' in page_html
     assert 'value="halfcheetah"' in page_html and 'value="external"' in page_html
 
-    # 3. Verify all JS assets + inline <script> syntax cleanly under Node
+    # 3. Verify all JS assets (including externalized app.js) syntax-check cleanly under Node
     pkg_dir = Path(__file__).resolve().parent.parent / "direct_evolution_together"
-    for fname in ("cppn_core.js", "sim_worker.js", "cheetah_renderer.js", "mujoco_gl.js", "network_viz.js"):
+    for fname in (
+        "app.js",
+        "cppn_core.js",
+        "sim_worker.js",
+        "cheetah_renderer.js",
+        "lunar_renderer.js",
+        "snake_renderer.js",
+        "mujoco_gl.js",
+        "network_viz.js",
+        "scene_cache.js",
+    ):
         subprocess.run(["node", "--check", str(pkg_dir / "frontend" / fname)], check=True)
-
-    html_raw = (pkg_dir / "templates" / "direct_evolution_together" / "index.html").read_text()
-    inline_js = html_raw.split("<script>\n", 1)[1].rsplit("</script>", 1)[0]
-    inline_js = re.sub(r"\{\{[^}]+\}\}", "template_val", inline_js)
-    with tempfile.NamedTemporaryFile(suffix=".js", delete=False, mode="w") as tf:
-        tf.write(inline_js)
-        tmp_js = tf.name
-    try:
-        subprocess.run(["node", "--check", tmp_js], check=True)
-    finally:
-        Path(tmp_js).unlink(missing_ok=True)
 
     # 4. Verify DetNetworkViz handles HyperNEAT substrates, CPPN graphs, and arbitrary NEAT DAGs + cycles
     nv_path = str(pkg_dir / "frontend" / "network_viz.js")
@@ -3494,6 +3496,7 @@ def test_individual_short_uuid_permalinks_and_expandable_left_panel(client, sett
 
     # 2. Index HTML renders expandable left-hand Individuals panel, hide/show controls, & UUID link badges
     lobby_html = client.get("/").content.decode("utf-8")
+    app_js = client.get("/assets/app.js").content.decode("utf-8")
     for required_marker in (
         'id="individuals-panel"',
         'id="left-rail-expand-btn"',
@@ -3504,10 +3507,10 @@ def test_individual_short_uuid_permalinks_and_expandable_left_panel(client, sett
         'id="fs-uuid-badge"',
         'id="fs-copy-link-btn"',
         'id="det-initial-ind"',
-        "toggleHideIndividual",
-        "focusOrOpenIndividualByUuid",
     ):
         assert required_marker in lobby_html, f"Missing {required_marker} in index.html"
+    for js_marker in ("toggleHideIndividual", "focusOrOpenIndividualByUuid"):
+        assert js_marker in app_js, f"Missing {js_marker} in /assets/app.js"
 
     # 3. Live WS + HTTP permalinks (/i/<uuid>/, /p/<room>/i/<uuid>/) & JSON API for live and ancestor individuals
     with _ws_server(seed=True, pop_size=6, max_votes=4) as port:
@@ -4052,12 +4055,28 @@ def test_client_asset_registry_and_lazy_wire_optimization(client, tmp_path):
     from direct_evolution_together.models import ChatMessage
     from direct_evolution_together.public_assets import stage_public_assets
 
-    # 1. Initial HTML omits render-blocking <script src>, embeds lean task specs (< 5 KB vs > 20 KB full),
-    #    serves /assets/deferred_ui.css with gzip + ETag, and hydrates full task specs via /api/config/?task_specs=1.
+    # 1. Initial HTML is lean (< 95 KB vs > 700 KB inline), uses only defer'd external scripts (zero render-blocking <script src>),
+    #    embeds lean task specs (< 14 KB vs > 22 KB full), serves /assets/app.js, /assets/app.css, and
+    #    /assets/deferred_ui.css with gzip + ETag, and hydrates full task specs via /api/config/?task_specs=1.
     resp = client.get("/")
     assert resp.status_code == 200
     html = resp.content.decode("utf-8")
-    assert re.findall(r"<script\b[^>]*\bsrc=", html) == []
+    assert len(html) < 95_000, f"Expected lean HTML shell (<95KB), got {len(html)} bytes"
+    script_src_tags = re.findall(r"<script\b[^>]*\bsrc=[^>]*>", html)
+    assert len(script_src_tags) >= 1
+    for tag in script_src_tags:
+        assert "defer" in tag, f"Render-blocking script tag missing defer: {tag}"
+    assert "/assets/app.css" in html
+    assert "/assets/app.js" in html
+
+    app_js_resp = client.get("/assets/app.js?v=test", HTTP_ACCEPT_ENCODING="gzip")
+    assert app_js_resp.status_code == 200
+    assert app_js_resp.get("Content-Encoding") == "gzip"
+    assert "immutable" in app_js_resp.get("Cache-Control", "")
+    app_css_resp = client.get("/assets/app.css?v=test", HTTP_ACCEPT_ENCODING="gzip")
+    assert app_css_resp.status_code == 200
+    assert app_css_resp.get("Content-Encoding") == "gzip"
+    assert "immutable" in app_css_resp.get("Cache-Control", "")
 
     lean_raw = json.dumps(get_lean_task_specs_payload())
     full_raw = json.dumps(get_task_specs_payload())
@@ -4104,7 +4123,7 @@ def test_client_asset_registry_and_lazy_wire_optimization(client, tmp_path):
     assert (staged_dir / "deferred_ui.css.gz").is_file()
 
     # 2. Execute window.DetClientAssets in Node to verify loaded/loading/unloaded tracking across all categories
-    js_main = html.split("<script>\n", 1)[1].rsplit("</script>", 1)[0]
+    js_main = client.get("/assets/app.js").content.decode("utf-8")
     reg_start = js_main.index("const ASSET_URLS = {")
     reg_end = js_main.index("const loadedAssetScripts = new Map();")
     boot_start = js_main.index('DetClientAssets.register("wasm", "simWorker:0"')
@@ -4430,8 +4449,8 @@ def test_handle_no_stacked_suffixes_and_refresh_cid_lifecycle(client):
             assert _recv_until(s2, "identity")["username"] == "so-102-2"
             assert _recv_until(s3, "identity")["username"] == "so-102-3"
 
-    # 2. Client-side JS verification against actual rendered index.html helpers in Node
-    resp = client.get("/")
+    # 2. Client-side JS verification against actual served app.js helpers in Node
+    resp = client.get("/assets/app.js")
     assert resp.status_code == 200
     html = resp.content.decode("utf-8")
     m_disambig = re.search(
@@ -4609,12 +4628,11 @@ def test_network_inspector_loader_lifecycle_and_populora_rendering(client, tmp_p
     from direct_evolution_together.populora_engine import create_populora_population
 
     pkg_dir = Path(__file__).resolve().parent.parent / "direct_evolution_together"
-    resp = client.get("/")
+    resp = client.get("/assets/app.js")
     assert resp.status_code == 200
-    html = resp.content.decode("utf-8")
+    js_main = resp.content.decode("utf-8")
 
     # 1. Verify ensureNetworkViz sequences cppn_core -> network_viz and clears cache on init failure
-    js_main = html.split("<script>\n", 1)[1].rsplit("</script>", 1)[0]
     loader_start = js_main.index("const ASSET_URLS = {")
     loader_end = js_main.index("const wsViaProxy =")
     assert "ensureNetworkViz()" in js_main
@@ -4904,12 +4922,13 @@ def test_one_thousand_population_sharding_evolution_and_slice_hydration(client, 
     create_sec = time.perf_counter() - t_create0
     assert create_sec < 4.0, f"Creating 1,000-individual PopuLoRA room took too long: {create_sec:.2f}s"
 
-    # Verify UI pagination & auto-sim controls are present in rendered room HTML
+    # Verify UI pagination & auto-sim controls are present in rendered room HTML + externalized app.js
     room_html = client.get(f"/p/{slug}/").content.decode("utf-8")
+    app_js = client.get("/assets/app.js").content.decode("utf-8")
     assert 'id="grid-page-bar"' in room_html
     assert 'id="crowd-shard-auto-btn"' in room_html
-    assert "const GRID_WINDOW_THRESHOLD = 96;" in room_html
-    assert "const GRID_PAGE_SIZE = 60;" in room_html
+    assert "const GRID_WINDOW_THRESHOLD = 96;" in app_js
+    assert "const GRID_PAGE_SIZE = 60;" in app_js
 
     # Verify exported crowd_worker.py supports multi-threaded --workers and includeRankings=False
     cw_src = client.get(f"/export/crowd-worker/?room={slug}").content.decode("utf-8")
@@ -5123,9 +5142,9 @@ def test_non_crowdsourced_mode_and_legacy_production_migration(client, settings,
         spec = get_task_spec("microduck")
         assert spec.crowd_contribute is False
         assert spec.sim_phase_enabled is False
-        html = client.get("/").content.decode("utf-8")
-        assert 'const EVAL_DB_PREFIX = "eval:v2:";' in html
-        assert "hasSceneReplayPoses" in html
+        app_js = client.get("/assets/app.js").content.decode("utf-8")
+        assert 'const EVAL_DB_PREFIX = "eval:v2:";' in app_js
+        assert "hasSceneReplayPoses" in app_js
     finally:
         monkeypatch.delenv("DET_CROWD_TRUST_ENABLED", raising=False)
         reload_config()
@@ -5360,7 +5379,8 @@ def test_lunarlander_js_python_parity_convergence_and_video(client, tmp_path, se
     assert (media_root / media["png_rel"]).stat().st_size > 500
 
     html = client.get("/").content.decode("utf-8")
-    assert "lunar_renderer.js" in html
+    app_js = client.get("/assets/app.js").content.decode("utf-8")
+    assert "lunar_renderer.js" in app_js
     assert "LunarLander-v3" in html
     assert "Brood Selection" in html
     assert "10.1109/ICEC.1994.350030" in html
@@ -5577,6 +5597,7 @@ def test_brood_selection_size_2_e2e(client, settings):
 def test_swipe_voting_ui_semantics_and_ws_undo(client, tmp_path):
     """Verify swipe-to-vote UI markers, explicit set/flip/undo JS semantics, and live WS cast_vote undo."""
     html = client.get("/").content.decode("utf-8")
+    js_main = client.get("/assets/app.js").content.decode("utf-8")
     for marker in (
         'id="view-grid-btn"',
         'id="view-swipe-btn"',
@@ -5589,15 +5610,17 @@ def test_swipe_voting_ui_semantics_and_ws_undo(client, tmp_path):
         'id="swipe-inspect-btn"',
         'id="fs-swipe-like"',
         'id="fs-swipe-nope"',
+    ):
+        assert marker in html, f"Missing swipe marker {marker} in index.html"
+    for js_marker in (
         "function setExplicitVote(",
         "function attachGridCardSwipe(",
         "function commitSwipeDeckDecision(",
         "function undoSwipeDeckDecision(",
     ):
-        assert marker in html, f"Missing swipe marker {marker} in index.html"
+        assert js_marker in js_main, f"Missing swipe JS marker {js_marker} in /assets/app.js"
 
-    # Extract and execute real voting helpers from index.html in Node
-    js_main = html.split("<script>\n", 1)[1].rsplit("</script>", 1)[0]
+    # Extract and execute real voting helpers from /assets/app.js in Node
     fn_start = js_main.index("function getMyVote(goal, idx) {")
     fn_end = js_main.index("function applyCardFilter(refilter) {")
     vote_start = js_main.index("function canVoteOnGoal(goal, idx, targetVal) {")
@@ -5700,21 +5723,25 @@ console.log(JSON.stringify({{
 def test_individuals_panel_no_load_jerk_and_mobile_rpg_vote_popups(client, tmp_path):
     """Verify zero-jerk initial hiding of #individuals-panel and mobile RPG +1/-1 peer vote popups."""
     html = client.get("/").content.decode("utf-8")
+    app_css = client.get("/assets/app.css").content.decode("utf-8")
+    js_main = client.get("/assets/app.js").content.decode("utf-8")
 
     # 1. Initial HTML/CSS prevents individuals panel flash/layout shift before population loads
     for marker in (
         '<script id="det-boot-layout">',
         '<aside id="individuals-panel" class="card left-rail is-collapsed" hidden',
         "body.is-population-loading .left-rail,",
-        "body:not(.left-rail-collapsed) main,",
         'id="rpg-vote-fx-layer"',
+    ):
+        assert marker in html, f"Missing expected marker {marker} in index.html"
+    assert "body:not(.left-rail-collapsed) main," in app_css
+    for js_marker in (
         "function collectPeerVoteEvents(",
         "function spawnMobileRpgVotePop(",
     ):
-        assert marker in html, f"Missing expected marker {marker} in index.html"
+        assert js_marker in js_main, f"Missing expected JS marker {js_marker} in /assets/app.js"
 
-    # 2. Extract and run real RPG vote popup helpers from index.html in Node
-    js_main = html.split("<script>\n", 1)[1].rsplit("</script>", 1)[0]
+    # 2. Extract and run real RPG vote popup helpers from /assets/app.js in Node
     start = js_main.index("const THUMB_UP_SVG =")
     end = js_main.index("function attachGridCardSwipe(")
 
@@ -6138,9 +6165,10 @@ def test_snake_js_python_parity_evolution_and_video(client, tmp_path, settings):
     assert (media_root / media["png_rel"]).stat().st_size > 500
 
     html = client.get("/").content.decode("utf-8")
-    assert "snake_renderer.js" in html
+    app_js = client.get("/assets/app.js").content.decode("utf-8")
+    assert "snake_renderer.js" in app_js
     assert "Snake (4" in html
-    assert "snakeSharedSeedEnabled" in html
+    assert "snakeSharedSeedEnabled" in app_js
 
     # 5. Per-generation rotating seeds + shared_seed=True vs shared_seed=False (Python <-> JS parity)
     from direct_evolution_together.environments import (
@@ -6410,6 +6438,100 @@ def test_snake_room_32_pop_32_votes_per_user_and_32_required_e2e(client, setting
             assert len(evolved["genomes"]) == 32
             assert evolved["min_votes"] == 32
             assert evolved["max_votes_per_user"] == 32
+
+
+@pytest.mark.django_db
+def test_focus_mturk_mode_queue_balancing_and_completion(client, tmp_path):
+    """Verify Focus / MTurk auto-swipe UI markers, balanced least-voted queue ordering, and deterministic completion codes."""
+    html = client.get("/").content.decode("utf-8")
+    app_css = client.get("/assets/app.css").content.decode("utf-8")
+    app_js = client.get("/assets/app.js").content.decode("utf-8")
+
+    for marker in (
+        'id="view-focus-btn"',
+        'id="focus-mode-bar"',
+        'id="focus-exit-btn"',
+        'id="focus-copy-link-btn"',
+        'id="focus-top-progress"',
+        'id="focus-gen-toast"',
+        'id="mobile-bottom-nav"',
+        'id="mobile-meta-toggle"',
+    ):
+        assert marker in html, f"Missing Focus/Mobile marker {marker} in index.html"
+
+    for css_marker in (
+        "body.is-focus-mode",
+        "body.is-focus-mode.is-mturk-locked",
+        ".focus-wait-card",
+        ".focus-complete-card",
+        ".mobile-bottom-nav",
+    ):
+        assert css_marker in app_css, f"Missing CSS marker {css_marker} in app.css"
+
+    # Extract real computeFocusCompletionCode + buildSwipeQueueIndices from app.js and verify unbiased queue balancing
+    code_start = app_js.index("function computeFocusCompletionCode(")
+    code_end = app_js.index("function showFocusGenToast(")
+    q_start = app_js.index("function buildSwipeQueueIndices(")
+    q_end = app_js.index("function syncSwipeQueue(")
+
+    harness = tmp_path / "focus_mode_check.js"
+    harness.write_text(
+        f"""
+const assert = require("assert");
+const roomName = "study-room";
+const activeGoalName = "Butterfly";
+const savedUsername = "A1MTURK99";
+let focusMode = true;
+let gridFilter = "all";
+const myVoted = new Set([1]);
+const hiddenSet = new Set([4]);
+function goalTaskId(g) {{ return g.task || "image"; }}
+function isGoalSharded() {{ return false; }}
+function isControlGoal() {{ return false; }}
+function getTaskSpec() {{ return {{}}; }}
+function isIndividualHidden(_g, i) {{ return hiddenSet.has(i); }}
+function hasMyVote(_g, i) {{ return myVoted.has(i); }}
+function getGoalOrderedIndices(g) {{ return g.genomes.map((_, i) => i); }}
+
+{app_js[code_start:code_end]}
+{app_js[q_start:q_end]}
+
+const goal = {{
+  name: "Butterfly",
+  task: "image",
+  generation: 0,
+  genomes: [{{}}, {{}}, {{}}, {{}}, {{}}, {{}}],
+  votes: [
+    {{ up: 5, down: 2 }}, // idx 0: 7 votes
+    {{ up: 0, down: 0 }}, // idx 1: already voted by me -> excluded
+    {{ up: 0, down: 0 }}, // idx 2: 0 votes (tier 0)
+    {{ up: 1, down: 0 }}, // idx 3: 1 vote (tier 1)
+    {{ up: 0, down: 0 }}, // idx 4: hidden -> excluded
+    {{ up: 0, down: 0 }}, // idx 5: 0 votes (tier 0)
+  ],
+}};
+
+const q = buildSwipeQueueIndices(goal, false);
+assert.strictEqual(q.length, 4, "Should include only unvoted, non-hidden candidates");
+assert.ok(!q.includes(1), "Must exclude already-voted index 1");
+assert.ok(!q.includes(4), "Must exclude hidden index 4");
+assert.deepStrictEqual(q.slice(0, 2).sort((a, b) => a - b), [2, 5], "Least-voted (0-vote) candidates must come first");
+assert.strictEqual(q[2], 3, "1-vote candidate must precede 7-vote candidate");
+assert.strictEqual(q[3], 0, "Most-voted candidate must come last");
+
+const c1 = computeFocusCompletionCode(20);
+const c2 = computeFocusCompletionCode(20);
+const c3 = computeFocusCompletionCode(21);
+assert.strictEqual(c1, c2, "Completion code must be deterministic");
+assert.notStrictEqual(c1, c3, "Different vote counts must produce distinct codes");
+assert.ok(/^DET-[0-9A-F]{{6}}-20$/.test(c1), "Unexpected code format: " + c1);
+console.log(JSON.stringify({{ queue: q, code: c1 }}));
+""",
+        encoding="utf-8",
+    )
+    out = json.loads(subprocess.check_output(["node", str(harness)], text=True))
+    assert out["queue"][-1] == 0 and out["code"].endswith("-20")
+
 
 
 

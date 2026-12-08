@@ -392,6 +392,9 @@ def _custom_base_dir() -> Path | None:
     return None
 
 
+_PERSISTED_BASE_JSONS: set[str] = set()
+
+
 def _persist_base_model_static_json(
     base_hash: str,
     payload: dict[str, object],
@@ -403,9 +406,13 @@ def _persist_base_model_static_json(
     if b_dir is None or not base_hash:
         return
     json_path = b_dir / f"{base_hash}.json"
+    cache_key = str(json_path)
+    if cache_key in _PERSISTED_BASE_JSONS and json_path.is_file():
+        return
     if json_path.is_file():
         try:
             if b'"obs_dim"' in json_path.read_bytes():
+                _PERSISTED_BASE_JSONS.add(cache_key)
                 return
         except OSError:
             pass
@@ -418,6 +425,7 @@ def _persist_base_model_static_json(
         tmp.write_bytes(raw)
         tmp.replace(json_path)
         write_gzip_sidecar(json_path, compresslevel=compresslevel)
+        _PERSISTED_BASE_JSONS.add(cache_key)
     except Exception:
         pass
 
@@ -553,13 +561,17 @@ def _seed_oscillatory_population_(
 
 
 @torch.no_grad()
-def _quantize_pop_f16_roundtrip_(pop: Population) -> None:
+def _quantize_pop_f16_roundtrip_(pop: Population, indices: Tensor | None = None) -> None:
     """Roundtrip LoRA weights through float16 in-place so server & browser share identical numbers."""
     for key in pop.weight_down:
         wd = pop.weight_down[key].data
         wu = pop.weight_up[key].data
-        wd.copy_(wd.to(torch.float16).to(wd.dtype))
-        wu.copy_(wu.to(torch.float16).to(wu.dtype))
+        if indices is not None:
+            wd[indices] = wd[indices].to(torch.float16).to(wd.dtype)
+            wu[indices] = wu[indices].to(torch.float16).to(wu.dtype)
+        else:
+            wd.copy_(wd.to(torch.float16).to(wd.dtype))
+            wu.copy_(wu.to(torch.float16).to(wu.dtype))
 
 
 # lora gauge canonicalization & population serialization
@@ -690,7 +702,8 @@ def _load_genomes_into_population(
     *,
     cached_pop: Population | None = None,
     cached_base_hash: str = "",
-) -> tuple[Population, str, int]:
+    cached_hashes: list[str] | None = None,
+) -> tuple[Population, str, int, list[str]]:
     if not genome_dicts:
         raise ValueError("Cannot reconstruct empty PopuLoRA population.")
 
@@ -700,15 +713,17 @@ def _load_genomes_into_population(
     low_rank = int(first.get("low_rank") or policy_spec.get("low_rank", 8))
     lora_targets = tuple(policy_spec.get("lora_targets") or ())
     p_cnt = len(genome_dicts)
+    cur_hashes = [str(g.get("hash") or "") for g in genome_dicts]
 
-    if (
+    reused_pop = (
         exists(cached_pop)
         and cached_pop.pop_size == p_cnt
         and cached_pop.low_rank == low_rank
         and tuple(cached_pop.lora_targets) == lora_targets
-        and cached_base_hash
+        and bool(cached_base_hash)
         and (not base_hash or base_hash == cached_base_hash)
-    ):
+    )
+    if reused_pop:
         pop = cached_pop
         resolved_hash = cached_base_hash
     else:
@@ -723,25 +738,43 @@ def _load_genomes_into_population(
             policy_spec=policy_spec,
         )
 
-    for path in lora_targets:
-        key = path.replace(".", "_")
-        wd_all, wu_all = pop.weight_down[key].data, pop.weight_up[key].data
-        in_dim, r_d = int(wd_all.shape[1]), int(wd_all.shape[2])
-        out_dim, _ = int(wu_all.shape[1]), int(wu_all.shape[2])
-        downs, ups = [], []
+    if reused_pop and cached_hashes is not None and len(cached_hashes) == p_cnt:
+        dirty_slots = [
+            idx for idx in range(p_cnt)
+            if not cur_hashes[idx] or cur_hashes[idx] != cached_hashes[idx]
+        ]
+    else:
+        dirty_slots = list(range(p_cnt))
 
-        for idx, g in enumerate(genome_dicts):
-            adapters = g.get("adapters")
-            entry = adapters.get(key) if isinstance(adapters, dict) else None
-            if not isinstance(entry, dict):
-                raise ValueError(f"Missing LoRA adapter '{key}' in genome #{idx}.")
-            downs.append(str(entry["down"]))
-            ups.append(str(entry["up"]))
+    if dirty_slots:
+        full_load = len(dirty_slots) == p_cnt
+        dirty_idx_t = None if full_load else torch.as_tensor(dirty_slots, dtype=torch.long, device=pop.device)
+        for path in lora_targets:
+            key = path.replace(".", "_")
+            wd_all, wu_all = pop.weight_down[key].data, pop.weight_up[key].data
+            in_dim, r_d = int(wd_all.shape[1]), int(wd_all.shape[2])
+            out_dim, _ = int(wu_all.shape[1]), int(wu_all.shape[2])
+            downs, ups = [], []
 
-        wd_all.copy_(_decode_f16_batch_b64(downs, (in_dim, r_d)))
-        wu_all.copy_(_decode_f16_batch_b64(ups, (out_dim, r_d)))
+            for idx in dirty_slots:
+                g = genome_dicts[idx]
+                adapters = g.get("adapters")
+                entry = adapters.get(key) if isinstance(adapters, dict) else None
+                if not isinstance(entry, dict):
+                    raise ValueError(f"Missing LoRA adapter '{key}' in genome #{idx}.")
+                downs.append(str(entry["down"]))
+                ups.append(str(entry["up"]))
 
-    return pop, resolved_hash, base_seed
+            dec_d = _decode_f16_batch_b64(downs, (in_dim, r_d)).to(device=wd_all.device, dtype=wd_all.dtype)
+            dec_u = _decode_f16_batch_b64(ups, (out_dim, r_d)).to(device=wu_all.device, dtype=wu_all.dtype)
+            if full_load:
+                wd_all.copy_(dec_d)
+                wu_all.copy_(dec_u)
+            else:
+                wd_all[dirty_idx_t] = dec_d
+                wu_all[dirty_idx_t] = dec_u
+
+    return pop, resolved_hash, base_seed, cur_hashes
 
 
 def validate_populora_genome_dict(
@@ -883,6 +916,7 @@ def create_populora_population(
 class _GoalPopuloraRuntime:
     pop: Population | None = None
     pop_base_hash: str = ""
+    pop_hashes: list[str] | None = None
     aurora: Aurora | None = None
     aurora_feat_dim: int = 0
     eps_min: float = 0.005
@@ -1149,8 +1183,12 @@ def evolve_populora_population(
         cur_n = target_pop
 
     rt = _get_goal_runtime(room, goal, island_id=island_id)
-    pop, base_hash, base_seed = _load_genomes_into_population(
-        genomes, policy_spec, cached_pop=rt.pop, cached_base_hash=rt.pop_base_hash
+    pop, base_hash, base_seed, _ = _load_genomes_into_population(
+        genomes,
+        policy_spec,
+        cached_pop=rt.pop,
+        cached_base_hash=rt.pop_base_hash,
+        cached_hashes=rt.pop_hashes,
     )
     rt.pop = pop
     rt.pop_base_hash = base_hash
@@ -1244,7 +1282,13 @@ def evolve_populora_population(
     rt.last_fitnesses = [float(x) for x in fits.detach().cpu().tolist()]
     rt.last_descriptors = descriptors.detach().cpu().float() if descriptors is not None else None
 
-    if large_pop_mode:
+    use_dns = bool(policy_spec.get("use_dns", True)) and descriptors is not None and cur_n >= min_dns_pop
+    use_swarm = bool(policy_spec.get("use_swarm", True))
+    use_champ_backup = bool(policy_spec.get("use_champ_backup", True))
+    eff_survive_frac = float(policy_spec.get("survive_frac", survive_frac))
+    eff_weight_decay = float(policy_spec.get("weight_decay", weight_decay))
+
+    if large_pop_mode and use_swarm:
         _canonicalize_lora_gauge_(pop)
 
     # Update champion backup before evolving so best-ever individual is never lost
@@ -1257,12 +1301,6 @@ def evolve_populora_population(
 
     old_ids = [int(g["id"]) for g in genomes]
     ranked_old = [old_ids[i] for i in fits.argsort(descending=True).tolist()]
-
-    use_dns = bool(policy_spec.get("use_dns", True)) and descriptors is not None and cur_n >= min_dns_pop
-    use_swarm = bool(policy_spec.get("use_swarm", True))
-    use_champ_backup = bool(policy_spec.get("use_champ_backup", True))
-    eff_survive_frac = float(policy_spec.get("survive_frac", survive_frac))
-    eff_weight_decay = float(policy_spec.get("weight_decay", weight_decay))
     comp_fits = (
         _tiled_quality_dominated_novelty(
             fits,
@@ -1390,17 +1428,55 @@ def evolve_populora_population(
             )
             ops_per_slot.append("mutation")
 
-    next_genomes = _population_to_genome_dicts(
-        pop,
-        task_id=task_id,
-        base_hash=base_hash,
-        base_seed=base_seed,
-        parents_per_slot=parents_per_slot,
-        ops_per_slot=ops_per_slot,
-    )
+    can_reuse_elite = not (large_pop_mode and use_swarm)
+    encode_slots: list[int] = []
+    encode_parents: list[list[int]] = []
+    encode_ops: list[str] = []
+    next_genomes: list[dict[str, object] | None] = [None] * cur_n
+    for slot in range(cur_n):
+        if (
+            can_reuse_elite
+            and slot in elite_set
+            and not (champ_restored_slot0 and slot == 0)
+            and genomes[slot].get("hash")
+            and isinstance(genomes[slot].get("adapters"), dict)
+        ):
+            src = genomes[slot]
+            next_genomes[slot] = {
+                "id": _alloc_genome_id(),
+                "uuid": alloc_short_uuid(),
+                "kind": "populora",
+                "task": task_id,
+                "parents": parents_per_slot[slot],
+                "op": "elite",
+                "base_hash": base_hash,
+                "base_seed": int(base_seed),
+                "low_rank": int(pop.low_rank),
+                "adapters": src["adapters"],
+                "hash": src["hash"],
+            }
+        else:
+            encode_slots.append(slot)
+            encode_parents.append(parents_per_slot[slot])
+            encode_ops.append(ops_per_slot[slot])
 
+    if encode_slots:
+        encoded = _population_to_genome_dicts(
+            pop,
+            task_id=task_id,
+            base_hash=base_hash,
+            base_seed=base_seed,
+            indices=encode_slots,
+            parents_per_slot=encode_parents,
+            ops_per_slot=encode_ops,
+        )
+        for slot, gd in zip(encode_slots, encoded):
+            next_genomes[slot] = gd
+
+    final_genomes = [g for g in next_genomes if g is not None]
+    rt.pop_hashes = [str(g.get("hash") or "") for g in final_genomes]
     top_score = int(round(best_fit)) if has_sim.any() else (max(scores) if scores else 0)
-    return next_genomes, top_score
+    return final_genomes, top_score
 
 
 @torch.no_grad()
@@ -1452,11 +1528,16 @@ def evolve_populora_broods(
         up_counts = (list(up_counts) + [0] * target_pop)[:target_pop]
 
     rt = _get_goal_runtime(room, goal, island_id=island_id)
-    pre_pop, base_hash, base_seed = _load_genomes_into_population(
-        genomes, policy_spec, cached_pop=rt.pop, cached_base_hash=rt.pop_base_hash
+    pre_pop, base_hash, base_seed, pre_hashes = _load_genomes_into_population(
+        genomes,
+        policy_spec,
+        cached_pop=rt.pop,
+        cached_base_hash=rt.pop_base_hash,
+        cached_hashes=rt.pop_hashes,
     )
     rt.pop = pre_pop
     rt.pop_base_hash = base_hash
+    rt.pop_hashes = pre_hashes
     _restore_pending_brood_sigmas_(rt, pre_pop, genomes, hash_length=hash_length)
     pre_snap = _snapshot_pop(pre_pop)
     old_ids = [int(g["id"]) for g in genomes]
@@ -1574,7 +1655,7 @@ def evolve_populora_broods(
         pop.mutate_("full_gaussian", individuals=culled_t, epsilon=cand_eps)
         if eff_weight_decay > 0:
             pop.regularize_(weight_decay=eff_weight_decay, individuals=culled_t)
-        _quantize_pop_f16_roundtrip_(pop)
+        _quantize_pop_f16_roundtrip_(pop, indices=culled_t)
         batch = _population_to_genome_dicts(
             pop,
             task_id=task_id,
@@ -1643,7 +1724,7 @@ def resize_populora_population(
 @torch.no_grad()
 def save_populora_checkpoint_bytes(genome: dict, policy_spec: dict[str, object]) -> bytes:
     """Export a merged PyTorch state_dict ``.pt`` compatible with ``populora/train_microduck.py``."""
-    pop, _, _ = _load_genomes_into_population([genome], policy_spec)
+    pop, _, _, _ = _load_genomes_into_population([genome], policy_spec)
     _, (w_down, w_up) = pop.individual_weights(0)
     state = {k: v.detach().cpu().clone() for k, v in pop.model.state_dict().items()}
     for path in pop.lora_targets:

@@ -1,8 +1,10 @@
 import base64
+from collections import OrderedDict
 from dataclasses import dataclass
 import gzip
 import hashlib
 import hmac
+import http.client
 import io
 import json
 import mimetypes
@@ -18,6 +20,7 @@ import zipfile
 
 from django.conf import settings
 from django.core.exceptions import RequestDataTooBig, TooManyFilesSent
+from django.db.models import Count, Max, Q
 from django.http import (
     FileResponse,
     Http404,
@@ -271,12 +274,7 @@ def index(
     can_evolve_now = _resolve_evolve_now_access(request)
     cfg = get_config()
     contributor_id, cid_is_new = _resolve_contributor_id(request)
-    fe_dir = Path(__file__).resolve().parent / "frontend"
-    fe_sig = hashlib.sha256()
-    for fe_p in sorted([*fe_dir.glob("*.js"), *fe_dir.glob("*.css")]):
-        st = fe_p.stat()
-        fe_sig.update(f"{fe_p.name}:{st.st_size}:{st.st_mtime_ns}|".encode("ascii"))
-    asset_ver = fe_sig.hexdigest()[:10]
+    asset_ver = _compute_asset_version()
     mujoco_wasm_url = cfg.mujoco_wasm_url or settings.MUJOCO_WASM_URL
     if not mujoco_wasm_url:
         vendor_mujoco = Path(__file__).resolve().parent / "assets" / "vendor" / "mujoco" / "mujoco.js"
@@ -347,17 +345,40 @@ _ASSET_CONTENT_TYPES = {
     ".png": "image/png",
 }
 _PKG_DIR = Path(__file__).resolve().parent
+_ASSET_VER_CACHE: str | None = None
+
+
+def _compute_asset_version() -> str:
+    global _ASSET_VER_CACHE
+    if not settings.DEBUG and _ASSET_VER_CACHE is not None:
+        return _ASSET_VER_CACHE
+    fe_dir = _PKG_DIR / "frontend"
+    fe_sig = hashlib.sha256()
+    for fe_p in sorted([*fe_dir.glob("*.js"), *fe_dir.glob("*.css")]):
+        st = fe_p.stat()
+        fe_sig.update(f"{fe_p.name}:{st.st_size}:{st.st_mtime_ns}|".encode("ascii"))
+    wasm_p = _PKG_DIR / "assets" / "vendor" / "mujoco" / "mujoco.wasm"
+    if wasm_p.is_file():
+        st = wasm_p.stat()
+        fe_sig.update(f"mujoco.wasm:{st.st_size}:{st.st_mtime_ns}|".encode("ascii"))
+    ver = fe_sig.hexdigest()[:10]
+    if not settings.DEBUG:
+        _ASSET_VER_CACHE = ver
+    return ver
+
+
 _ASSET_CACHE_LOCK = threading.Lock()
-_ASSET_CACHE: dict[tuple[str, int, int], tuple[bytes, bytes | None, str, str]] = {}
+_ASSET_CACHE: OrderedDict[tuple[str, int, int], tuple[bytes, bytes | None, bytes | None, str, str, str]] = OrderedDict()
 
 
-def _get_cached_asset(candidate: Path) -> tuple[bytes, bytes | None, str, str]:
+def _get_cached_asset(candidate: Path) -> tuple[bytes, bytes | None, bytes | None, str, str, str]:
     st = candidate.stat()
     key = (str(candidate), st.st_mtime_ns, st.st_size)
     with _ASSET_CACHE_LOCK:
         hit = _ASSET_CACHE.get(key)
-    if hit is not None:
-        return hit
+        if hit is not None:
+            _ASSET_CACHE.move_to_end(key)
+            return hit
 
     raw = candidate.read_bytes()
     gz_sidecar = candidate.with_name(candidate.name + ".gz")
@@ -368,11 +389,19 @@ def _get_cached_asset(candidate: Path) -> tuple[bytes, bytes | None, str, str]:
         gz = gzip.compress(raw, compresslevel=6)
     if gz is not None and len(gz) >= len(raw):
         gz = None
+
+    br_sidecar = candidate.with_name(candidate.name + ".br")
+    br: bytes | None = None
+    if br_sidecar.is_file() and br_sidecar.stat().st_mtime_ns == st.st_mtime_ns:
+        br = br_sidecar.read_bytes()
+        if len(br) >= len(raw):
+            br = None
+
     base_tag = f"{st.st_mtime_ns:x}-{st.st_size:x}"
-    entry = (raw, gz, f'"{base_tag}"', f'"{base_tag}-gz"')
+    entry = (raw, gz, br, f'"{base_tag}"', f'"{base_tag}-gz"', f'"{base_tag}-br"')
     with _ASSET_CACHE_LOCK:
-        if len(_ASSET_CACHE) > 48:
-            _ASSET_CACHE.clear()
+        while len(_ASSET_CACHE) >= 64:
+            _ASSET_CACHE.popitem(last=False)
         _ASSET_CACHE[key] = entry
     return entry
 
@@ -408,10 +437,11 @@ def serve_asset(request: HttpRequest, asset_name: str) -> HttpResponse:
         if candidate.is_file():
             suffix = candidate.suffix.lower()
             ctype = _ASSET_CONTENT_TYPES[suffix]
-            raw, gz, raw_tag, gz_tag = _get_cached_asset(candidate)
+            raw, gz, br, raw_tag, gz_tag, br_tag = _get_cached_asset(candidate)
             accept_enc = (request.META.get("HTTP_ACCEPT_ENCODING") or "").lower()
-            use_gz = gz is not None and "gzip" in accept_enc
-            etag = gz_tag if use_gz else raw_tag
+            use_br = br is not None and "br" in accept_enc
+            use_gz = (not use_br) and gz is not None and "gzip" in accept_enc
+            etag = br_tag if use_br else (gz_tag if use_gz else raw_tag)
             cache_ctrl = (
                 "public, max-age=31536000, immutable"
                 if (
@@ -428,8 +458,11 @@ def serve_asset(request: HttpRequest, asset_name: str) -> HttpResponse:
                 resp["Vary"] = "Accept-Encoding"
                 return resp
 
-            resp = HttpResponse(gz if use_gz else raw, content_type=ctype)
-            if use_gz:
+            body_bytes = br if use_br else (gz if use_gz else raw)
+            resp = HttpResponse(body_bytes, content_type=ctype)
+            if use_br:
+                resp["Content-Encoding"] = "br"
+            elif use_gz:
                 resp["Content-Encoding"] = "gzip"
             resp["ETag"] = etag
             resp["Cache-Control"] = cache_ctrl
@@ -1981,6 +2014,23 @@ def _find_individual_by_uuid(ind_uuid: str, room_hint: str = "") -> dict[str, ob
                 continue
 
     elif hint:
+        # O(1) internal UUID lookup on standalone Mummy WS before downloading whole-room snapshots!
+        configured = _configured_admin_password()
+        if configured:
+            st_u, raw_u = _ws_internal_request(
+                "GET",
+                f"/internal/room-uuid/{urllib.parse.quote(hint, safe='')}/{urllib.parse.quote(clean_uuid, safe='')}",
+                configured,
+            )
+            if st_u == 200 and raw_u:
+                try:
+                    fast_parsed = json.loads(raw_u)
+                    if isinstance(fast_parsed, dict) and fast_parsed.get("ok"):
+                        packed = _pack_uuid_hit_from_raw(fast_parsed, clean_uuid)
+                        if packed is not None:
+                            return packed
+                except ValueError:
+                    pass
         snap = _fetch_room_snapshot(hint)
         if isinstance(snap, dict):
             hit = _search_goals_for_uuid(hint, snap.get("goals") or [], clean_uuid)
@@ -2238,6 +2288,36 @@ def api_crowd_evals(request: HttpRequest, room: str) -> HttpResponse:
             if active_only and g_stubs:
                 pop_hashes = g_index.hashes
 
+    live_peers = _get_live_room_peer_count(room, goal=goal_name, island_id=island_id)
+    eff_quorum = resolve_effective_quorum(cfg, active_peers=live_peers, sharded=sharded)
+    accept_enc = (request.META.get("HTTP_ACCEPT_ENCODING") or "").lower()
+    etag_suffix = "-gz" if "gzip" in accept_enc else ""
+
+    # O(1) indexed ETag pre-check BEFORE reading & JSON-dumping multi-MB replay blobs!
+    fast_etag = ""
+    if goal_name and not cid_is_new:
+        agg_qs = ExternalEvalResult.objects.filter(
+            room=room,
+            goal=goal_name,
+            island_id=island_id,
+            generation=generation,
+        )
+        if trusted_only:
+            agg_qs = agg_qs.filter(status="verified")
+        if pop_hashes is not None:
+            agg_qs = agg_qs.filter(genome_hash__in=pop_hashes)
+        agg = agg_qs.aggregate(cnt=Count("id"), v_cnt=Count("id", filter=Q(status="verified")), mx=Max("updated_at"))
+        mx_dt = agg.get("mx")
+        mx_ns = int(mx_dt.timestamp() * 1_000_000) if mx_dt is not None else 0
+        etag_basis = f"{room}|{goal_name}|{island_id}|{generation}|{int(trusted_only)}|{int(active_only)}|{int(sharded)}|{eff_quorum}|{len(g_stubs)}|{agg.get('cnt') or 0}|{agg.get('v_cnt') or 0}|{mx_ns}|{cid}"
+        fast_etag = f'W/"{hashlib.sha1(etag_basis.encode("utf-8")).hexdigest()[:16]}{etag_suffix}"'
+        if request.headers.get("If-None-Match") == fast_etag:
+            not_mod = HttpResponseNotModified()
+            not_mod["ETag"] = fast_etag
+            not_mod["Cache-Control"] = "private, no-cache"
+            not_mod["Vary"] = "Accept-Encoding"
+            return not_mod
+
     items = (
         fetch_room_evals(
             room,
@@ -2255,8 +2335,6 @@ def api_crowd_evals(request: HttpRequest, room: str) -> HttpResponse:
         eval_map = {str(it["hash"]): it for it in items if isinstance(it, dict) and it.get("hash")}
         rankings = compute_goal_eval_rankings(list(g_stubs), eval_map)
 
-    live_peers = _get_live_room_peer_count(room, goal=goal_name, island_id=island_id)
-    eff_quorum = resolve_effective_quorum(cfg, active_peers=live_peers, sharded=sharded)
     payload_obj = {
         "ok": True,
         "room": room,
@@ -2270,9 +2348,7 @@ def api_crowd_evals(request: HttpRequest, room: str) -> HttpResponse:
         "rankings": rankings,
     }
     raw_bytes = json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
-    accept_enc = (request.META.get("HTTP_ACCEPT_ENCODING") or "").lower()
-    etag_suffix = "-gz" if "gzip" in accept_enc else ""
-    etag = f'W/"{hashlib.sha1(raw_bytes).hexdigest()[:16]}{etag_suffix}"'
+    etag = fast_etag or f'W/"{hashlib.sha1(raw_bytes).hexdigest()[:16]}{etag_suffix}"'
     if not cid_is_new and request.headers.get("If-None-Match") == etag:
         not_mod = HttpResponseNotModified()
         not_mod["ETag"] = etag
@@ -2556,6 +2632,9 @@ def _verify_admin_password(submitted: str) -> tuple[bool, int, str]:
     return True, 200, ""
 
 
+_INTERNAL_HTTP_LOCAL = threading.local()
+
+
 def _ws_internal_request(
     method: str,
     path: str,
@@ -2565,19 +2644,52 @@ def _ws_internal_request(
     timeout: float = 5.0,
 ) -> tuple[int, str]:
     ws_host = "127.0.0.1" if settings.WS_HOST == "0.0.0.0" else settings.WS_HOST
-    url = f"http://{ws_host}:{settings.WS_PORT}{path}"
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"X-Admin-Password": password}
+    ws_port = int(settings.WS_PORT)
+    data = json.dumps(body, separators=(",", ":")).encode("utf-8") if body is not None else None
+    headers = {
+        "X-Admin-Password": password,
+        "Connection": "keep-alive",
+        "Accept-Encoding": "gzip",
+    }
     if data is not None:
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode("utf-8", errors="replace")
-    except urllib.error.URLError as exc:
-        return 502, f"WebSocket server unreachable: {exc.reason}"
+
+    target_key = (ws_host, ws_port)
+    for attempt in range(2):
+        conn: http.client.HTTPConnection | None = getattr(_INTERNAL_HTTP_LOCAL, "conn", None)
+        conn_key = getattr(_INTERNAL_HTTP_LOCAL, "key", None)
+        if conn is None or conn_key != target_key:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            conn = http.client.HTTPConnection(ws_host, ws_port, timeout=timeout)
+            _INTERNAL_HTTP_LOCAL.conn = conn
+            _INTERNAL_HTTP_LOCAL.key = target_key
+        else:
+            conn.timeout = timeout
+        try:
+            conn.request(method, path, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            status = int(resp.status)
+            if (resp.getheader("Content-Encoding") or "").lower() == "gzip" and raw:
+                try:
+                    raw = gzip.decompress(raw)
+                except OSError:
+                    pass
+            return status, raw.decode("utf-8", errors="replace")
+        except (http.client.HTTPException, OSError) as exc:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            _INTERNAL_HTTP_LOCAL.conn = None
+            if attempt == 0:
+                continue
+            return 502, f"WebSocket server unreachable: {exc}"
+    return 502, "WebSocket server unreachable"
 
 
 def _fetch_room_pop_sizes(room: str, configured: str) -> tuple[int, dict[str, int], str]:

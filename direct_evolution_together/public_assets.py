@@ -8,6 +8,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import subprocess
 
 PKG_DIR = Path(__file__).resolve().parent
 
@@ -17,6 +18,56 @@ PUBLIC_ASSET_SUFFIXES = frozenset(
 PRECOMPRESS_SUFFIXES = frozenset(
     {".js", ".mjs", ".css", ".xml", ".urdf", ".wasm", ".json", ".bin", ".stl", ".obj"}
 )
+
+
+def _compress_brotli(raw: bytes, *, quality: int = 11) -> bytes | None:
+    """Compress bytes with Brotli using Python `brotli`/`brotlicffi` or the `brotli` CLI if available."""
+    try:
+        import brotli as _br  # type: ignore[import-not-found]
+        return _br.compress(raw, quality=quality)
+    except Exception:
+        pass
+    try:
+        import brotlicffi as _br  # type: ignore[import-not-found]
+        return _br.compress(raw, quality=quality)
+    except Exception:
+        pass
+    br_bin = shutil.which("brotli")
+    if not br_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [br_bin, f"-q", str(int(quality)), "-c"],
+            input=raw,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+    except Exception:
+        return None
+    return None
+
+
+def write_brotli_sidecar(target: Path, *, quality: int = 11) -> Path | None:
+    """Write `<target>.br` with identical mtime for Brotli-capable servers/views if smaller than raw."""
+    raw = target.read_bytes()
+    if len(raw) < 256:
+        return None
+    br = _compress_brotli(raw, quality=quality)
+    if br is None:
+        return None
+    br_path = target.with_name(target.name + ".br")
+    if len(br) >= len(raw):
+        if br_path.exists():
+            br_path.unlink()
+        return None
+    tmp_br = br_path.with_name(br_path.name + ".tmp")
+    tmp_br.write_bytes(br)
+    st = target.stat()
+    os.utime(tmp_br, ns=(st.st_atime_ns, st.st_mtime_ns))
+    tmp_br.replace(br_path)
+    return br_path
 
 
 def iter_source_assets(pkg_dir: Path = PKG_DIR) -> dict[str, Path]:
@@ -65,9 +116,10 @@ def stage_public_assets(
     dest_dir: str | Path,
     *,
     precompress: bool = True,
+    brotli: bool = False,
     pkg_dir: Path = PKG_DIR,
 ) -> dict[str, int]:
-    """Sync all `/assets/*` files into `dest_dir` with optional `.gz` sidecars for Nginx `gzip_static`."""
+    """Sync all `/assets/*` files into `dest_dir` with optional `.gz` (and `.br`) sidecars for Nginx."""
     dest = Path(dest_dir).resolve()
     dest.mkdir(parents=True, exist_ok=True)
     sources = iter_source_assets(pkg_dir)
@@ -75,6 +127,7 @@ def stage_public_assets(
     expected_rels: set[str] = set()
     copied = 0
     gzipped = 0
+    brotlied = 0
 
     for rel, src in sources.items():
         expected_rels.add(rel)
@@ -101,6 +154,14 @@ def stage_public_assets(
                     gzipped += 1
                 else:
                     expected_rels.discard(rel + ".gz")
+            if brotli:
+                br_path = out.with_name(out.name + ".br")
+                expected_rels.add(rel + ".br")
+                if needs_copy or not br_path.is_file() or br_path.stat().st_mtime_ns != out_st.st_mtime_ns:
+                    if write_brotli_sidecar(out) is not None:
+                        brotlied += 1
+                    else:
+                        expected_rels.discard(rel + ".br")
 
     removed = 0
     for existing in sorted(dest.rglob("*"), reverse=True):
@@ -119,6 +180,7 @@ def stage_public_assets(
         "total": len(sources),
         "copied": copied,
         "gzipped": gzipped,
+        "brotlied": brotlied,
         "removed": removed,
     }
 
@@ -127,10 +189,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Stage direct-evolution-together public assets for Nginx")
     parser.add_argument("dest", help="Target directory to populate (aliased to /assets/ in Nginx)")
     parser.add_argument("--no-gzip", action="store_true", help="Skip generating .gz sidecars")
+    parser.add_argument("--brotli", action="store_true", help="Also generate .br Brotli sidecars if available")
     args = parser.parse_args()
-    stats = stage_public_assets(args.dest, precompress=not args.no_gzip)
+    stats = stage_public_assets(args.dest, precompress=not args.no_gzip, brotli=args.brotli)
     print(
-        f"assets: {stats['total']} staged ({stats['copied']} updated, {stats['gzipped']} precompressed, {stats['removed']} pruned)"
+        f"assets: {stats['total']} staged ({stats['copied']} updated, {stats['gzipped']} gz, {stats['brotlied']} br, {stats['removed']} pruned)"
     )
 
 

@@ -454,37 +454,55 @@
       layersNodes[n.layer].push(n);
     }
 
+    // Precompute incoming/outgoing adjacency maps once -> O(V log V + E) instead of O(V*E log V)
+    const inAdj = new Map();
+    const outAdj = new Map();
+    for (const e of parsedEdges) {
+      if (!e.enabled || e.recurrent) continue;
+      if (!inAdj.has(e.to)) inAdj.set(e.to, []);
+      inAdj.get(e.to).push(e.from);
+      if (!outAdj.has(e.from)) outAdj.set(e.from, []);
+      outAdj.get(e.from).push(e.to);
+    }
+
     // 2-pass barycenter sweep on hidden layers to reduce crossings
+    const posInLayer = new Map();
+    const refreshLayerPos = (l) => {
+      const arr = layersNodes[l];
+      for (let i = 0; i < arr.length; i++) posInLayer.set(arr[i].id, i);
+    };
+    for (let l = 0; l <= outputLayer; l++) refreshLayerPos(l);
+
     for (let pass = 0; pass < 2; pass++) {
       for (let l = 1; l < outputLayer; l++) {
-        layersNodes[l].sort((a, b) => {
-          const score = (node) => {
-            const rels = parsedEdges.filter((e) => e.enabled && !e.recurrent && e.to === node.id);
-            if (!rels.length) return node.index;
+        const scores = new Map();
+        for (const node of layersNodes[l]) {
+          const rels = inAdj.get(node.id);
+          if (!rels || !rels.length) {
+            scores.set(node.id, node.index);
+          } else {
             let s = 0;
-            for (const e of rels) {
-              const src = nodeMap.get(e.from);
-              s += src ? layersNodes[src.layer].indexOf(src) : 0;
-            }
-            return s / rels.length;
-          };
-          return score(a) - score(b);
-        });
+            for (let k = 0; k < rels.length; k++) s += posInLayer.get(rels[k]) || 0;
+            scores.set(node.id, s / rels.length);
+          }
+        }
+        layersNodes[l].sort((a, b) => scores.get(a.id) - scores.get(b.id));
+        refreshLayerPos(l);
       }
       for (let l = outputLayer - 1; l >= 1; l--) {
-        layersNodes[l].sort((a, b) => {
-          const score = (node) => {
-            const rels = parsedEdges.filter((e) => e.enabled && !e.recurrent && e.from === node.id);
-            if (!rels.length) return node.index;
+        const scores = new Map();
+        for (const node of layersNodes[l]) {
+          const rels = outAdj.get(node.id);
+          if (!rels || !rels.length) {
+            scores.set(node.id, node.index);
+          } else {
             let s = 0;
-            for (const e of rels) {
-              const dst = nodeMap.get(e.to);
-              s += dst ? layersNodes[dst.layer].indexOf(dst) : 0;
-            }
-            return s / rels.length;
-          };
-          return score(a) - score(b);
-        });
+            for (let k = 0; k < rels.length; k++) s += posInLayer.get(rels[k]) || 0;
+            scores.set(node.id, s / rels.length);
+          }
+        }
+        layersNodes[l].sort((a, b) => scores.get(a.id) - scores.get(b.id));
+        refreshLayerPos(l);
       }
     }
 
@@ -1042,232 +1060,126 @@
     }
 
     _renderSvgGraph() {
+      // High-performance 2D Canvas interactive graph (replaces 1,300+ SVG DOM nodes & 4,000 attr writes/hover)
+      // SVG is generated lazily on demand in exportSvg().
       const m = this.model;
       this.stage.innerHTML = "";
       this._nodeDom.clear();
       this._edgeDom.clear();
       this._outputBarDom.clear();
+      this.svgEl = null;
 
       const wrap = elHtml("div", "det-nv-svg-wrap");
-      const svg = elSvg("svg", {
-        viewBox: `0 0 ${m.width} ${m.height}`,
-        class: "det-nv-svg",
-        preserveAspectRatio: "xMidYMid meet",
-      });
-      this.svgEl = svg;
+      const canvas = document.createElement("canvas");
+      const dpr = Math.min(2, (typeof window !== "undefined" && window.devicePixelRatio) || 1);
+      canvas.width = Math.round(m.width * dpr);
+      canvas.height = Math.round(m.height * dpr);
+      canvas.className = "det-nv-svg det-nv-canvas";
+      canvas.style.width = "100%";
+      canvas.style.height = "auto";
+      canvas.style.aspectRatio = `${m.width} / ${m.height}`;
+      canvas.style.display = "block";
+      canvas.style.touchAction = "manipulation";
+      this._graphCanvas = canvas;
+      this._graphDpr = dpr;
 
-      // Clean dark canvas backdrop for standalone SVG export too
-      svg.appendChild(elSvg("rect", {
-        x: 0,
-        y: 0,
-        width: m.width,
-        height: m.height,
-        rx: 12,
-        fill: "#0b0b0f",
-      }));
-
-      // Layer column guide lines + headers
-      const headerGroup = elSvg("g", { class: "det-nv-layer-headers" });
-      m.layersNodes.forEach((arr, idx) => {
-        if (!arr.length) return;
-        const x = arr[0].x;
-        headerGroup.appendChild(elSvg("line", {
-          x1: x,
-          y1: 36,
-          x2: x,
-          y2: m.height - 20,
-          stroke: "rgba(255,255,255,0.04)",
-          "stroke-dasharray": "3 4",
-        }));
-        const title = elSvg("text", {
-          x,
-          y: 22,
-          "text-anchor": "middle",
-          fill: "#71717a",
-          "font-size": "11",
-          "font-weight": "600",
-          "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
-        });
-        title.textContent = m.layerTitles[idx] || `L${idx}`;
-        headerGroup.appendChild(title);
-      });
-      svg.appendChild(headerGroup);
-
-      // Edges group (drawn below nodes)
-      const edgeGroup = elSvg("g", { class: "det-nv-edges" });
-      for (const e of m.edges) {
-        const src = m.nodeMap.get(e.from);
-        const dst = m.nodeMap.get(e.to);
-        if (!src || !dst) continue;
-        const path = elSvg("path", {
-          d: this._edgePath(src, dst, e),
-          fill: "none",
-          "stroke-linecap": "round",
-          class: "det-nv-edge",
-        });
-        path.addEventListener("mouseenter", () => this._onHoverEdge(e));
-        path.addEventListener("mouseleave", () => this._clearHover());
-        edgeGroup.appendChild(path);
-        this._edgeDom.set(e.id, { path, edge: e });
-      }
-      svg.appendChild(edgeGroup);
-
-      // Nodes group
-      const nodeGroup = elSvg("g", { class: "det-nv-nodes" });
       const dense = m.layersNodes.some((arr) => arr.length >= 16);
-      const radiusBase = dense ? 8 : 11;
-      const inLabelPx = Number(m.inLabelPx || 62);
-      const outLabelPx = Number(m.outLabelPx || 54);
-      const barStartX = radiusBase + 16 + outLabelPx;
-      const barCenterX = barStartX + 28;
-      const inLiveValX = -(radiusBase + 14 + inLabelPx);
+      this._nodeRadiusBase = dense ? 8 : 11;
 
-      for (const n of m.nodes) {
-        const g = elSvg("g", {
-          transform: `translate(${n.x.toFixed(1)}, ${n.y.toFixed(1)})`,
-          class: "det-nv-node",
-          style: "cursor:pointer",
-        });
-
-        // Bias outer ring when |bias| > 0.01
-        const biasMag = Math.abs(n.bias || 0);
-        if (n.kind !== "input" && biasMag > 0.005) {
-          const biasRing = elSvg("circle", {
-            r: radiusBase + 3.5,
-            fill: "none",
-            stroke: n.bias >= 0 ? "rgba(52,211,153,0.55)" : "rgba(251,113,133,0.55)",
-            "stroke-width": Math.min(2.8, 0.8 + biasMag * 1.4).toFixed(2),
-            "stroke-dasharray": "3 2",
+      // Track lightweight output torque-bar descriptors (zero extra DOM nodes, API-compatible with updateActivations)
+      for (let i = 0; i < m.nodes.length; i++) {
+        const n = m.nodes[i];
+        if (n.kind === "output" && m.kind !== "cppn") {
+          const barX = n.x + this._nodeRadiusBase + 6;
+          const barW = 40;
+          const attrs = { x: String(barX + barW / 2), width: "0", fill: "#34d399" };
+          this._outputBarDom.set(n.id, {
+            barX,
+            cx: barX + barW / 2,
+            halfW: barW / 2,
+            barFill: {
+              getAttribute: (k) => attrs[k],
+              setAttribute: (k, v) => { attrs[k] = String(v); },
+            },
           });
-          g.appendChild(biasRing);
         }
+      }
 
-        const fillCol =
-          n.kind === "input"
-            ? "#13293d"
-            : n.kind === "output"
-              ? "#1f2419"
-              : "#18181f";
-        const strokeCol =
-          n.kind === "input"
-            ? "#38bdf8"
-            : n.kind === "output"
-              ? "#f5c451"
-              : n.activationColor || "#a1a1aa";
-
-        const circle = elSvg("circle", {
-          r: radiusBase,
-          fill: fillCol,
-          stroke: strokeCol,
-          "stroke-width": n.kind === "hidden" ? "1.6" : "1.8",
-        });
-        g.appendChild(circle);
-
-        // Activation badge inside/next to hidden node in CPPN / NEAT modes
-        if ((m.kind === "cppn" || m.kind === "neat") && n.kind === "hidden") {
-          const badge = elSvg("text", {
-            x: 0,
-            y: 3,
-            "text-anchor": "middle",
-            fill: n.activationColor || "#e4e4e7",
-            "font-size": radiusBase >= 10 ? "7.5" : "6.5",
-            "font-weight": "700",
-            "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
-            "pointer-events": "none",
-          });
-          badge.textContent = (n.activationName || "").slice(0, 4);
-          g.appendChild(badge);
-        }
-
-        // Pin label on left (inputs) or right (outputs)
-        if (n.kind === "input") {
-          const lbl = elSvg("text", {
-            x: -(radiusBase + 7),
-            y: 3.5,
-            "text-anchor": "end",
-            fill: "#bae6fd",
-            "font-size": dense ? "10" : "11",
-            "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
-          });
-          lbl.textContent = n.label;
-          g.appendChild(lbl);
-        } else if (n.kind === "output") {
-          const lbl = elSvg("text", {
-            x: radiusBase + 8,
-            y: 3.5,
-            "text-anchor": "start",
-            fill: "#fde68a",
-            "font-size": "11",
-            "font-weight": "600",
-            "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
-          });
-          lbl.textContent = n.label;
-          g.appendChild(lbl);
-
-          // Output live torque / signal bar slot (for control substrates, NEAT policies, and PopuLoRA adapters)
-          if (m.kind === "substrate" || m.kind === "neat" || m.kind === "populora") {
-            const barBg = elSvg("rect", {
-              x: barStartX,
-              y: -4,
-              width: 56,
-              height: 8,
-              rx: 4,
-              fill: "rgba(255,255,255,0.06)",
-              stroke: "rgba(255,255,255,0.08)",
-              "stroke-width": 0.6,
-            });
-            const barCenter = elSvg("line", {
-              x1: barCenterX,
-              y1: -5,
-              x2: barCenterX,
-              y2: 5,
-              stroke: "rgba(255,255,255,0.22)",
-              "stroke-width": 0.8,
-            });
-            const barFill = elSvg("rect", {
-              x: barCenterX,
-              y: -3.5,
-              width: 0,
-              height: 7,
-              rx: 3,
-              fill: "#34d399",
-            });
-            g.appendChild(barBg);
-            g.appendChild(barCenter);
-            g.appendChild(barFill);
-            this._outputBarDom.set(n.id, {
-              barFill,
-              cx: barCenterX,
-              halfW: 27,
-            });
+      // Hit-test helper for both desktop hover and mobile touch tap!
+      const hitTestPoint = (clientX, clientY) => {
+        const rect = canvas.getBoundingClientRect();
+        if (!rect.width || !rect.height) return { node: null, edge: null };
+        const mx = ((clientX - rect.left) / rect.width) * m.width;
+        const my = ((clientY - rect.top) / rect.height) * m.height;
+        const hitR = Math.max(16, this._nodeRadiusBase + 8);
+        let bestNode = null;
+        let bestDist = hitR * hitR;
+        for (let i = 0; i < m.nodes.length; i++) {
+          const n = m.nodes[i];
+          const dx = mx - n.x;
+          const dy = my - n.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 <= bestDist) {
+            bestDist = d2;
+            bestNode = n;
           }
         }
+        if (bestNode) return { node: bestNode, edge: null };
+        // Fallback: closest visible edge midpoint / curve sample
+        let bestEdge = null;
+        let bestED2 = 100; // 10px radius
+        const tau = this.threshold;
+        for (let i = 0; i < m.edges.length; i++) {
+          const e = m.edges[i];
+          if (e.enabled === false || Math.abs(e.weight) < tau) continue;
+          const src = m.nodeMap.get(e.from);
+          const dst = m.nodeMap.get(e.to);
+          if (!src || !dst) continue;
+          // Distance from point to segment (fast approximation for bezier hover)
+          const vx = dst.x - src.x;
+          const vy = dst.y - src.y;
+          const l2 = vx * vx + vy * vy || 1;
+          const t = Math.max(0, Math.min(1, ((mx - src.x) * vx + (my - src.y) * vy) / l2));
+          const px = src.x + t * vx;
+          const py = src.y + t * vy;
+          const d2 = (mx - px) * (mx - px) + (my - py) * (my - py);
+          if (d2 < bestED2) {
+            bestED2 = d2;
+            bestEdge = e;
+          }
+        }
+        return { node: null, edge: bestEdge };
+      };
 
-        // Live activation value pill (positioned to prevent neighbor overlap in dense layers)
-        const liveValAttrs =
-          n.kind === "input"
-            ? { x: inLiveValX, y: 3.5, "text-anchor": "end", fill: "#94a3b8" }
-            : n.kind === "output"
-              ? { x: barCenterX, y: -8, "text-anchor": "middle", fill: "#e4e4e7" }
-              : { x: 0, y: -(radiusBase + 5), "text-anchor": "middle", fill: "#e4e4e7" };
-        const liveValText = elSvg("text", {
-          ...liveValAttrs,
-          "font-size": "8.5",
-          "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
-          opacity: "0",
-          "pointer-events": "none",
-        });
-        g.appendChild(liveValText);
+      canvas.addEventListener("pointermove", (ev) => {
+        if (ev.pointerType === "touch") return;
+        const hit = hitTestPoint(ev.clientX, ev.clientY);
+        if (hit.node) {
+          if (this.hoveredNodeId !== hit.node.id) this._onHoverNode(hit.node);
+        } else if (hit.edge) {
+          if (this.hoveredEdgeId !== hit.edge.id) this._onHoverEdge(hit.edge);
+        } else if (this.hoveredNodeId || this.hoveredEdgeId) {
+          this._clearHover();
+        }
+      });
+      canvas.addEventListener("pointerleave", () => {
+        if (this.hoveredNodeId || this.hoveredEdgeId) this._clearHover();
+      });
+      // Mobile tap-to-inspect support!
+      canvas.addEventListener("pointerdown", (ev) => {
+        const hit = hitTestPoint(ev.clientX, ev.clientY);
+        if (hit.node) {
+          if (this.hoveredNodeId === hit.node.id) this._clearHover();
+          else this._onHoverNode(hit.node);
+        } else if (hit.edge) {
+          if (this.hoveredEdgeId === hit.edge.id) this._clearHover();
+          else this._onHoverEdge(hit.edge);
+        } else if (this.hoveredNodeId || this.hoveredEdgeId) {
+          this._clearHover();
+        }
+      });
 
-        g.addEventListener("mouseenter", () => this._onHoverNode(n));
-        g.addEventListener("mouseleave", () => this._clearHover());
-        nodeGroup.appendChild(g);
-        this._nodeDom.set(n.id, { group: g, circle, liveValText, node: n, strokeCol, fillCol });
-      }
-      svg.appendChild(nodeGroup);
-      wrap.appendChild(svg);
-
-      // In CPPN mode, overlay a compact 72x72 2D CPPN spatial slice preview in top-right corner
+      wrap.appendChild(canvas);
       if (m.kind === "cppn" && m.genome) {
         const previewCard = elHtml("div", "det-nv-cppn-preview");
         const pCanvas = document.createElement("canvas");
@@ -1279,13 +1191,245 @@
         previewCard.appendChild(pCap);
         wrap.appendChild(previewCard);
       }
-
       this.stage.appendChild(wrap);
-      this._applyFilterState();
-      if (this.liveActivations) this._paintLiveActivations();
+      this._scheduleCanvasRedraw();
+      this._updateMetaBar();
       this.detailBar.textContent = m.kind === "populora" && !m.hasAdapters
         ? "Archived PopuLoRA lineage ancestor — full LoRA adapter weights are only retained on live generation individuals."
-        : "Hover any neuron or synapse to inspect weights, activations, and receptive paths.";
+        : "Hover or tap any neuron or synapse to inspect weights, activations, and receptive paths.";
+    }
+
+    _scheduleCanvasRedraw() {
+      if (!this._graphCanvas || this._canvasRaf) return;
+      const run = () => {
+        this._canvasRaf = 0;
+        this._drawCanvasGraph();
+      };
+      if (typeof requestAnimationFrame === "function") {
+        this._canvasRaf = requestAnimationFrame(run);
+      } else {
+        run();
+      }
+    }
+
+    _drawCanvasGraph() {
+      const canvas = this._graphCanvas;
+      const m = this.model;
+      if (!canvas || !m || this.viewMode === "matrices") return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx || typeof ctx.beginPath !== "function") return;
+      const dpr = this._graphDpr || 1;
+      ctx.save();
+      if (typeof ctx.setTransform === "function") {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+
+      // Dark card backdrop
+      ctx.fillStyle = "#0b0b0f";
+      ctx.fillRect(0, 0, m.width, m.height);
+
+      // Layer guide lines + headers
+      ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "alphabetic";
+      for (let idx = 0; idx < m.layersNodes.length; idx++) {
+        const arr = m.layersNodes[idx];
+        if (!arr.length) continue;
+        const x = arr[0].x;
+        ctx.save();
+        ctx.strokeStyle = "rgba(255,255,255,0.045)";
+        ctx.setLineDash([3, 4]);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x, 36);
+        ctx.lineTo(x, m.height - 20);
+        ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle = "#90909b";
+        ctx.fillText(m.layerTitles[idx] || `L${idx}`, x, 22);
+      }
+
+      const tau = this.threshold;
+      const focusNode = this.hoveredNodeId;
+      const focusEdge = this.hoveredEdgeId;
+      const hasFocus = Boolean(focusNode || focusEdge);
+      const activeByNode = new Map();
+      const connectedNodes = new Set();
+      if (focusNode) connectedNodes.add(focusNode);
+
+      for (let i = 0; i < m.edges.length; i++) {
+        const e = m.edges[i];
+        if (e.enabled === false || Math.abs(e.weight) < tau) continue;
+        activeByNode.set(e.from, (activeByNode.get(e.from) || 0) + 1);
+        activeByNode.set(e.to, (activeByNode.get(e.to) || 0) + 1);
+        if (focusNode && (e.from === focusNode || e.to === focusNode)) {
+          connectedNodes.add(e.from);
+          connectedNodes.add(e.to);
+        }
+        if (focusEdge && e.id === focusEdge) {
+          connectedNodes.add(e.from);
+          connectedNodes.add(e.to);
+        }
+      }
+
+      // Draw all visible edges in a single fast pass
+      ctx.lineCap = "round";
+      const invMaxW = 1.0 / Math.max(1e-6, m.maxAbsWeight);
+      for (let i = 0; i < m.edges.length; i++) {
+        const e = m.edges[i];
+        const absW = Math.abs(e.weight);
+        if (e.enabled === false || absW < tau) continue;
+        const src = m.nodeMap.get(e.from);
+        const dst = m.nodeMap.get(e.to);
+        if (!src || !dst) continue;
+        const norm = Math.min(1.0, absW * invMaxW);
+        let opacity = 0.14 + 0.72 * Math.pow(norm, 0.78);
+        let width = 0.65 + 2.5 * Math.pow(norm, 0.85);
+        if (hasFocus) {
+          const hit = focusEdge ? e.id === focusEdge : (e.from === focusNode || e.to === focusNode);
+          opacity = hit ? 0.96 : 0.05;
+          if (hit) width = Math.max(1.8, width * 1.35);
+        }
+        ctx.strokeStyle = e.recurrent ? "#f5c451" : (e.weight >= 0 ? "#34d399" : "#fb7185");
+        ctx.globalAlpha = opacity;
+        ctx.lineWidth = width;
+        if (e.recurrent) ctx.setLineDash([4, 3]);
+        else ctx.setLineDash([]);
+        ctx.beginPath();
+        if (e.recurrent && src.id === dst.id) {
+          ctx.moveTo(src.x, src.y - 10);
+          ctx.bezierCurveTo(src.x - 24, src.y - 42, src.x + 24, src.y - 42, src.x + 1, src.y - 10);
+        } else if (e.recurrent) {
+          const mx = 0.5 * (src.x + dst.x);
+          const lift = Math.min(src.y, dst.y) - 46;
+          ctx.moveTo(src.x, src.y);
+          ctx.quadraticCurveTo(mx, lift, dst.x, dst.y);
+        } else {
+          const dx = Math.max(24, (dst.x - src.x) * 0.42);
+          ctx.moveTo(src.x, src.y);
+          ctx.bezierCurveTo(src.x + dx, src.y, dst.x - dx, dst.y, dst.x, dst.y);
+        }
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 1.0;
+
+      // Draw nodes + live activations + output bars
+      const radiusBase = this._nodeRadiusBase || 10;
+      const inLabelPx = Number(m.inLabelPx || 62);
+      const outLabelPx = Number(m.outLabelPx || 54);
+      const compactOut = m.layersNodes[m.layersNodes.length - 1]?.length >= 10;
+      const liveOn = Boolean(this.liveActivations && this.viewMode === "substrate");
+
+      for (let i = 0; i < m.nodes.length; i++) {
+        const n = m.nodes[i];
+        const actMeta = getActMeta(n.activationName || n.activationCode || "tanh");
+        const isIn = n.kind === "input";
+        const isOut = n.kind === "output";
+        const r = isIn || isOut ? radiusBase + 1 : radiusBase;
+        const strokeCol = isIn ? "#93c5fd" : isOut ? "#e4e4e7" : actMeta.color;
+        let fillCol = "#14141a";
+        const deg = activeByNode.get(n.id) || 0;
+        let op = 1.0;
+        if (hasFocus) op = connectedNodes.has(n.id) ? 1.0 : 0.22;
+        else if (this.hideIsolated && deg === 0) op = 0.18;
+
+        const liveVal = liveOn ? this._getLiveActivationForNode(n) : null;
+        if (liveVal !== null) {
+          const scaleDiv = n.layer === 0 ? 2.5 : 1.0;
+          const mag = Math.min(1.0, Math.abs(liveVal) / scaleDiv);
+          fillCol = liveVal >= 0
+            ? `rgba(52, 211, 153, ${(0.14 + 0.72 * mag).toFixed(2)})`
+            : `rgba(251, 113, 133, ${(0.14 + 0.72 * mag).toFixed(2)})`;
+        }
+
+        ctx.globalAlpha = op;
+        ctx.fillStyle = fillCol;
+        ctx.strokeStyle = connectedNodes.has(n.id) && hasFocus ? "#ffffff" : strokeCol;
+        ctx.lineWidth = isIn || isOut ? 1.8 : 1.5;
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // Activation short badge inside hidden node
+        if (!isIn && !isOut && r >= 9) {
+          ctx.fillStyle = actMeta.color;
+          ctx.font = "600 7.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(actMeta.short.slice(0, 4), n.x, n.y + 0.5);
+        }
+
+        // Input / Output labels
+        if (isIn) {
+          ctx.fillStyle = "#d4d4d8";
+          ctx.font = `600 ${radiusBase <= 8 ? 8.5 : 10}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+          ctx.textAlign = "end";
+          ctx.textBaseline = "middle";
+          ctx.fillText(n.label, n.x - r - 6, n.y);
+          if (liveVal !== null) {
+            ctx.fillStyle = "#a1a1aa";
+            ctx.font = "500 8px ui-monospace, SFMono-Regular, Menlo, monospace";
+            ctx.fillText(liveVal.toFixed(2), n.x - r - 6, n.y + 10);
+          }
+        } else if (isOut) {
+          ctx.fillStyle = "#f4f4f5";
+          ctx.font = `600 ${radiusBase <= 8 ? 8.5 : 10}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+          ctx.textAlign = "start";
+          ctx.textBaseline = "middle";
+          ctx.fillText(n.label, n.x + r + 7, n.y);
+          // Live output bar
+          if (liveVal !== null) {
+            const barW = Math.max(24, Math.min(48, outLabelPx - 14));
+            const halfW = barW * 0.5;
+            const bx = n.x + r + 8;
+            const by = n.y + (compactOut ? 6 : 8);
+            const cx = bx + halfW;
+            ctx.fillStyle = "rgba(255,255,255,0.08)";
+            ctx.fillRect(bx, by, barW, 4);
+            const clamped = Math.max(-1.0, Math.min(1.0, liveVal));
+            const wPx = Math.abs(clamped) * halfW;
+            ctx.fillStyle = clamped >= 0 ? "#34d399" : "#fb7185";
+            ctx.fillRect(clamped >= 0 ? cx : cx - wPx, by, wPx, 4);
+          }
+        }
+      }
+      ctx.restore();
+    }
+
+    _buildSvgForExport() {
+      const m = this.model;
+      const svg = elSvg("svg", {
+        viewBox: `0 0 ${m.width} ${m.height}`,
+        class: "det-nv-svg",
+        preserveAspectRatio: "xMidYMid meet",
+      });
+      svg.appendChild(elSvg("rect", { x: 0, y: 0, width: m.width, height: m.height, rx: 12, fill: "#0b0b0f" }));
+      const tau = this.threshold;
+      for (const e of m.edges) {
+        const absW = Math.abs(e.weight);
+        if (e.enabled === false || absW < tau) continue;
+        const src = m.nodeMap.get(e.from);
+        const dst = m.nodeMap.get(e.to);
+        if (!src || !dst) continue;
+        const norm = Math.min(1.0, absW / Math.max(1e-6, m.maxAbsWeight));
+        svg.appendChild(elSvg("path", {
+          d: this._edgePath(src, dst, e),
+          fill: "none",
+          stroke: e.recurrent ? "#f5c451" : (e.weight >= 0 ? "#34d399" : "#fb7185"),
+          "stroke-opacity": (0.14 + 0.72 * Math.pow(norm, 0.78)).toFixed(3),
+          "stroke-width": (0.65 + 2.5 * Math.pow(norm, 0.85)).toFixed(2),
+          "stroke-linecap": "round",
+        }));
+      }
+      const r = this._nodeRadiusBase || 10;
+      for (const n of m.nodes) {
+        const actMeta = getActMeta(n.activationName || n.activationCode || "tanh");
+        const strokeCol = n.kind === "input" ? "#93c5fd" : n.kind === "output" ? "#e4e4e7" : actMeta.color;
+        svg.appendChild(elSvg("circle", { cx: n.x, cy: n.y, r, fill: "#14141a", stroke: strokeCol, "stroke-width": "1.6" }));
+      }
+      return svg;
     }
 
     _edgePath(src, dst, edge) {
@@ -1311,6 +1455,11 @@
 
     _applyFilterState() {
       if (!this.model || this.viewMode === "matrices") return;
+      if (this._graphCanvas) {
+        this._scheduleCanvasRedraw();
+        if (!this.hoveredNodeId && !this.hoveredEdgeId) this._updateMetaBar();
+        return;
+      }
       const m = this.model;
       const tau = this.threshold;
       const activeByNode = new Map();
@@ -1466,6 +1615,25 @@
       const m = this.model;
       const acts = this.liveActivations;
       if (!m || this.viewMode !== "substrate") return;
+      if (this._graphCanvas) {
+        for (let i = 0; i < m.nodes.length; i++) {
+          const n = m.nodes[i];
+          const bar = this._outputBarDom.get(n.id);
+          if (!bar) continue;
+          const v = this._getLiveActivationForNode(n);
+          if (v === null || !Number.isFinite(v)) {
+            bar.barFill.setAttribute("width", "0");
+          } else {
+            const clamped = Math.max(-1.0, Math.min(1.0, v));
+            const wPx = Math.abs(clamped) * bar.halfW;
+            bar.barFill.setAttribute("width", wPx.toFixed(1));
+            bar.barFill.setAttribute("x", (clamped >= 0 ? bar.cx : bar.cx - wPx).toFixed(1));
+            bar.barFill.setAttribute("fill", clamped >= 0 ? "#34d399" : "#fb7185");
+          }
+        }
+        this._scheduleCanvasRedraw();
+        return;
+      }
 
       const applyNodeVal = (node, v, scaleDiv) => {
         const dom = this._nodeDom.get(node.id);
@@ -1692,9 +1860,10 @@
     }
 
     exportSvg() {
-      if (!this.svgEl || typeof XMLSerializer === "undefined" || typeof Blob === "undefined") return;
+      if (!this.model || typeof XMLSerializer === "undefined" || typeof Blob === "undefined") return;
+      const svgNode = this.svgEl || this._buildSvgForExport();
       const serializer = new XMLSerializer();
-      const raw = serializer.serializeToString(this.svgEl);
+      const raw = serializer.serializeToString(svgNode);
       const blob = new Blob([raw], { type: "image/svg+xml;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -1708,6 +1877,11 @@
     }
 
     destroy() {
+      if (this._canvasRaf && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this._canvasRaf);
+        this._canvasRaf = 0;
+      }
+      this._graphCanvas = null;
       this.container.innerHTML = "";
       this._nodeDom.clear();
       this._edgeDom.clear();

@@ -37,6 +37,37 @@ from .snake import (
 
 _SCENE_LOCK = threading.Lock()
 _SCENE_MODEL_CACHE: dict[str, mujoco.MjModel] = {}
+_SCENE_THREAD_LOCAL = threading.local()
+
+
+def _get_thread_scene_runtime(
+    scene_id: str,
+    *,
+    cache_key: tuple[object, ...] = (),
+    configure_fn: Any = None,
+) -> tuple[mujoco.MjModel, mujoco.MjData]:
+    """Reuse thread-local ``(MjModel, MjData)`` across rollouts to avoid multi-MB arena allocs."""
+    clean = str(scene_id).strip().lower()
+    full_key = (clean, cache_key)
+    bucket: dict[tuple[object, ...], tuple[mujoco.MjModel, mujoco.MjData]] | None = getattr(
+        _SCENE_THREAD_LOCAL, "runtimes", None
+    )
+    if bucket is None:
+        bucket = {}
+        _SCENE_THREAD_LOCAL.runtimes = bucket
+    hit = bucket.get(full_key)
+    if hit is not None:
+        model, data = hit
+        mujoco.mj_resetData(model, data)
+        return model, data
+    model = _load_scene_model(clean)
+    if configure_fn is not None:
+        configure_fn(model)
+    data = mujoco.MjData(model)
+    if len(bucket) >= 16:
+        bucket.clear()
+    bucket[full_key] = (model, data)
+    return model, data
 
 
 def _load_scene_model(scene_id: str) -> mujoco.MjModel:
@@ -121,17 +152,22 @@ def microduck_rollout(
 ) -> dict[str, Any]:
     spec = get_task_spec("microduck")
     p: dict[str, Any] = spec.resolve_env_params(env_params)
-    model = _load_scene_model("microduck")
-    data = mujoco.MjData(model)
-
     physics_dt = float(p.get("physics_dt", 0.004))
     kp_mult = float(p.get("kp_mult", 3.0))
     kv = float(p.get("kv", 0.1))
-    model.opt.timestep = physics_dt
-    for a in range(int(model.nu)):
-        model.actuator_gainprm[a, 0] *= kp_mult
-        model.actuator_biasprm[a, 1] = -model.actuator_gainprm[a, 0]
-        model.actuator_biasprm[a, 2] = -kv
+
+    def _cfg_microduck(m: mujoco.MjModel) -> None:
+        m.opt.timestep = physics_dt
+        for a in range(int(m.nu)):
+            m.actuator_gainprm[a, 0] *= kp_mult
+            m.actuator_biasprm[a, 1] = -m.actuator_gainprm[a, 0]
+            m.actuator_biasprm[a, 2] = -kv
+
+    model, data = _get_thread_scene_runtime(
+        "microduck",
+        cache_key=(physics_dt, kp_mult, kv),
+        configure_fn=_cfg_microduck,
+    )
 
     stand_idx = max(0, mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, "STAND"))
     home_qpos = model.key_qpos[stand_idx].copy()
@@ -422,9 +458,16 @@ def unitree_go2_rollout(
 ) -> dict[str, Any]:
     spec = get_task_spec("unitree_go2")
     p: dict[str, Any] = spec.resolve_env_params(env_params)
-    model = _load_scene_model("unitree_go2")
-    data = mujoco.MjData(model)
-    model.opt.timestep = float(p.get("physics_dt", 0.004))
+    physics_dt = float(p.get("physics_dt", 0.004))
+
+    def _cfg_go2(m: mujoco.MjModel) -> None:
+        m.opt.timestep = physics_dt
+
+    model, data = _get_thread_scene_runtime(
+        "unitree_go2",
+        cache_key=(physics_dt,),
+        configure_fn=_cfg_go2,
+    )
 
     home_idx = max(0, mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, "home"))
     home_qpos = model.key_qpos[home_idx].copy()
@@ -657,9 +700,16 @@ def so101_rollout(
     scene_id = str(p.get("scene_id") or spec.scene_id or "")
     arm_model = str(p.get("arm_model") or scene_id)
 
-    model = _load_scene_model(scene_id)
-    data = mujoco.MjData(model)
-    model.opt.timestep = float(p.get("physics_dt", 0.004))
+    physics_dt = float(p.get("physics_dt", 0.004))
+
+    def _cfg_so101(m: mujoco.MjModel) -> None:
+        m.opt.timestep = physics_dt
+
+    model, data = _get_thread_scene_runtime(
+        scene_id,
+        cache_key=(physics_dt,),
+        configure_fn=_cfg_so101,
+    )
 
     home_idx = max(0, mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, "home"))
     home_qpos = model.key_qpos[home_idx].copy()

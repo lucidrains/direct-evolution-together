@@ -371,6 +371,60 @@ def _resolve_default_geom_classes(root_elem: ET.Element) -> set[str]:
     return visual_classes
 
 
+def _quat_to_rotmat(q: np.ndarray) -> np.ndarray:
+    w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    return np.array(
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _export_mj_hull_to_binary_stl(model: mujoco.MjModel, mesh_id: int) -> bytes | None:
+    """Export MuJoCo's convex hull (from ``mesh_graph``) back into STL coordinates."""
+    gadr = int(model.mesh_graphadr[mesh_id])
+    if gadr < 0:
+        return None
+    vadr = int(model.mesh_vertadr[mesh_id])
+    vnum = int(model.mesh_vertnum[mesh_id])
+    g = model.mesh_graph
+    nv = int(g[gadr])
+    nf = int(g[gadr + 1])
+    if nv < 4 or nf < 4:
+        return None
+    face_start = gadr + 2 + 3 * nv + 3 * nf
+    faces = g[face_start : face_start + 3 * nf].reshape(nf, 3)
+    v_mj = model.mesh_vert[vadr : vadr + vnum].astype(np.float64)
+    rot = _quat_to_rotmat(model.mesh_quat[mesh_id])
+    v_orig = (v_mj @ rot.T) + model.mesh_pos[mesh_id]
+
+    buf = bytearray(84 + nf * 50)
+    buf[:80] = b"DET pre-baked convex hull".ljust(80, b"\x00")
+    struct.pack_into("<I", buf, 80, nf)
+    off = 84
+    for f in faces:
+        p0, p1, p2 = v_orig[int(f[0])], v_orig[int(f[1])], v_orig[int(f[2])]
+        n = np.cross(p1 - p0, p2 - p0)
+        ln = float(np.linalg.norm(n))
+        if ln > 1e-12:
+            n /= ln
+        struct.pack_into(
+            "<12fH",
+            buf,
+            off,
+            float(n[0]), float(n[1]), float(n[2]),
+            float(p0[0]), float(p0[1]), float(p0[2]),
+            float(p1[0]), float(p1[1]), float(p1[2]),
+            float(p2[0]), float(p2[1]), float(p2[2]),
+            0,
+        )
+        off += 50
+    return bytes(buf)
+
+
 def _strip_xml_for_physics(
     xml_path: Path,
     base_dir: Path,
@@ -378,8 +432,10 @@ def _strip_xml_for_physics(
     collision_meshes: set[str],
     vfs_files: dict[str, bytes],
     inherited_visual_classes: set[str] | None = None,
+    *,
+    max_hull_verts: int = 64,
 ) -> None:
-    """Recursively strip visual-only mesh geoms & copy required collision assets into ``vfs_files``."""
+    """Recursively strip visual-only mesh geoms & copy compact convex-hull collision assets into ``vfs_files``."""
     tree = ET.parse(xml_path)
     root = tree.getroot()
 
@@ -394,9 +450,13 @@ def _strip_xml_for_physics(
         inc_file = inc.attrib.get("file")
         if inc_file:
             inc_path = (xml_path.parent / inc_file).resolve()
-            _strip_xml_for_physics(inc_path, base_dir, model, collision_meshes, vfs_files, vis_classes)
+            _strip_xml_for_physics(
+                inc_path, base_dir, model, collision_meshes, vfs_files, vis_classes, max_hull_verts=max_hull_verts
+            )
 
     _bake_missing_inertials(root, model)
+
+    mj_mesh = int(mujoco.mjtObj.mjOBJ_MESH)
 
     # Remove visual-only mesh geoms
     for parent in root.iter():
@@ -420,12 +480,21 @@ def _strip_xml_for_physics(
                 if mname not in collision_meshes:
                     parent.remove(child)
                 elif mfile:
+                    if max_hull_verts > 0 and "maxhullvert" not in child.attrib:
+                        child.attrib["maxhullvert"] = str(int(max_hull_verts))
                     src_mesh = (xml_path.parent / meshdir / mfile).resolve()
                     if not src_mesh.is_file():
                         src_mesh = (base_dir / meshdir / mfile).resolve()
                     if src_mesh.is_file():
                         rel_mesh = src_mesh.relative_to(base_dir).as_posix()
-                        vfs_files[rel_mesh] = src_mesh.read_bytes()
+                        raw_bytes = src_mesh.read_bytes()
+                        if src_mesh.suffix.lower() == ".stl" and len(raw_bytes) > 16384:
+                            mid = mujoco.mj_name2id(model, mj_mesh, mname)
+                            if mid >= 0:
+                                baked = _export_mj_hull_to_binary_stl(model, mid)
+                                if baked is not None and len(baked) < len(raw_bytes):
+                                    raw_bytes = baked
+                        vfs_files[rel_mesh] = raw_bytes
 
     rel_xml = xml_path.resolve().relative_to(base_dir).as_posix()
     vfs_files[rel_xml] = ET.tostring(root, encoding="utf-8", xml_declaration=True)

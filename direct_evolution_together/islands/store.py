@@ -9,6 +9,7 @@ import os
 import re
 
 from django.db import close_old_connections, transaction
+from django.utils import timezone as dj_timezone
 from django.db.models import Count
 
 from direct_evolution_together import mummy_ws
@@ -155,22 +156,45 @@ def load_or_init_island(
 
 
 def flush_island_states() -> int:
-    """Drain dirty per-island snapshots from Mummy and upsert into ``IslandState``."""
+    """Drain dirty per-island snapshots from Mummy and batch-upsert into ``IslandState``."""
     raw = mummy_ws.drain_dirty_island_states()
     if not raw or raw == "[]":
         return 0
     items = json.loads(raw)
     if not items:
         return 0
-    with sqlite_atomic():
-        for item in items:
-            IslandState.objects.update_or_create(
+    now_ts = dj_timezone.now()
+    objs = []
+    for item in items:
+        defaults = island_state_defaults(item, state_json=str(item.get("state_json") or "{}"))
+        objs.append(
+            IslandState(
                 room=str(item["room"]),
                 goal=str(item["goal"]),
                 island_id=int(item["island_id"]),
-                defaults=island_state_defaults(item, state_json=str(item.get("state_json") or "{}")),
+                updated_at=now_ts,
+                **defaults,
             )
-    return len(items)
+        )
+    with sqlite_atomic():
+        IslandState.objects.bulk_create(
+            objs,
+            update_conflicts=True,
+            unique_fields=["room", "goal", "island_id"],
+            update_fields=[
+                "generation",
+                "phase",
+                "sim_completed",
+                "population_size",
+                "head_uuid",
+                "best_score",
+                "migrants_sent",
+                "migrants_received",
+                "state_json",
+                "updated_at",
+            ],
+        )
+    return len(objs)
 
 
 def restore_room_island_summaries(room: str) -> int:

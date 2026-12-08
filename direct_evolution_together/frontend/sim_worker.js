@@ -6,6 +6,7 @@ let taskSpecs = {};
 let basePath = "";
 let mujocoWasmUrl = "";
 let cheetahXmlUrl = "";
+let sharedWasmModule = null;
 
 let mujocoPromise = null;
 let cheetahModel = null;
@@ -402,17 +403,32 @@ function compilePopuLoraIndividual(baseModel, genome) {
     };
   }
 
-  if (mergedPopuLoraCache.size > 256) mergedPopuLoraCache.clear();
+  if (mergedPopuLoraCache.size >= 16) {
+    const oldestKey = mergedPopuLoraCache.keys().next().value;
+    if (oldestKey !== undefined) mergedPopuLoraCache.delete(oldestKey);
+  }
   mergedPopuLoraCache.set(cacheKey, compiled);
   return compiled;
 }
 
 function matVecLinearAct(layer, x, out, actKind) {
   const { w, b, in_dim: inDim, out_dim: outDim } = layer;
+  const inEnd4 = inDim - 3;
   for (let o = 0; o < outDim; o++) {
-    let acc = b ? b[o] : 0.0;
+    let acc0 = b ? b[o] : 0.0;
+    let acc1 = 0.0;
+    let acc2 = 0.0;
+    let acc3 = 0.0;
     const row = o * inDim;
-    for (let i = 0; i < inDim; i++) acc += w[row + i] * x[i];
+    let i = 0;
+    for (; i < inEnd4; i += 4) {
+      acc0 += w[row + i] * x[i];
+      acc1 += w[row + i + 1] * x[i + 1];
+      acc2 += w[row + i + 2] * x[i + 2];
+      acc3 += w[row + i + 3] * x[i + 3];
+    }
+    let acc = (acc0 + acc1) + (acc2 + acc3);
+    for (; i < inDim; i++) acc += w[row + i] * x[i];
     if (actKind === "relu") out[o] = acc > 0.0 ? acc : 0.0;
     else if (actKind === "tanh") out[o] = Math.tanh(acc);
     else out[o] = acc;
@@ -520,11 +536,33 @@ function createPopuLoraRunner(compiled) {
 async function ensureMujocoWasm() {
   if (!mujocoWasmUrl) throw new Error("MuJoCo WASM URL not configured.");
   if (!mujocoPromise) {
-    const absWasmUrl = new URL(mujocoWasmUrl, self.location.href).href;
+    const absUrlObj = new URL(mujocoWasmUrl, self.location.href);
+    const absWasmUrl = absUrlObj.href;
+    const versionQuery = absUrlObj.search || "";
     mujocoPromise = (async () => {
       const mod = await import(absWasmUrl);
       const loadFn = mod.default || mod;
-      return await loadFn();
+      const opts = {
+        locateFile(path, prefix) {
+          const base = (prefix || "") + path;
+          if (versionQuery && path.endsWith(".wasm") && !base.includes("?")) {
+            return base + versionQuery;
+          }
+          return base;
+        },
+      };
+      if (sharedWasmModule instanceof WebAssembly.Module) {
+        const compiledMod = sharedWasmModule;
+        opts.instantiateWasm = (imports, receiveInstance) => {
+          WebAssembly.instantiate(compiledMod, imports)
+            .then((inst) => receiveInstance(inst, compiledMod))
+            .catch((err) => {
+              throw err;
+            });
+          return {};
+        };
+      }
+      return await loadFn(opts);
     })();
   }
   return mujocoPromise;
@@ -544,6 +582,7 @@ function mountDetVfsArchive(mujoco, sceneId, arrayBuffer) {
   const rootDir = `/scenes/${sceneId}`;
   mujoco.FS.mkdirTree(rootDir);
 
+  const writtenPaths = [];
   let off = 12;
   for (let i = 0; i < fileCount; i++) {
     const plen = view.getUint16(off, true);
@@ -558,9 +597,10 @@ function mountDetVfsArchive(mujoco, sceneId, arrayBuffer) {
       mujoco.FS.mkdirTree(fullPath.slice(0, slash));
     }
     mujoco.FS.writeFile(fullPath, bytes.subarray(off, off + dlen));
+    writtenPaths.push(fullPath);
     off += dlen;
   }
-  return rootDir;
+  return { rootDir, writtenPaths };
 }
 
 async function ensureMujocoScene(sceneId, manifest, suppliedPhysicsBuf = null) {
@@ -589,10 +629,15 @@ async function ensureMujocoScene(sceneId, manifest, suppliedPhysicsBuf = null) {
 
   const [mujoco, physBuf] = await Promise.all([ensureMujocoWasm(), bufPromise]);
   if (!mountedScenes.has(sceneId)) {
-    const rootDir = mountDetVfsArchive(mujoco, sceneId, physBuf);
+    const { rootDir, writtenPaths } = mountDetVfsArchive(mujoco, sceneId, physBuf);
     const model = mujoco.MjModel.from_xml_path(`${rootDir}/${manifest.entry_xml}`);
     const data = new mujoco.MjData(model);
     mountedScenes.set(sceneId, { model, data, initialized: false, meta: {} });
+    // Free both JS ArrayBuffer and Emscripten MEMFS copies immediately after compile
+    physicsBufCache.delete(sceneId);
+    for (let i = 0; i < writtenPaths.length; i++) {
+      try { mujoco.FS.unlink(writtenPaths[i]); } catch {}
+    }
   }
   return { mujoco, ...mountedScenes.get(sceneId) };
 }
@@ -661,16 +706,34 @@ function subsampleTrajectory(rows, numSub = 16) {
 // --- Microduck 14-DOF Bipedal Gait Environment (exact match to populora/train_microduck.py) ---
 
 function ensureMicroduckSceneMeta(mujoco, entry, envParams) {
-  if (entry.initialized) return entry.meta;
   const { model } = entry;
   const p = envParams || {};
   const physicsDt = p.physics_dt || 0.004;
   const kpMult = p.kp_mult ?? 3.0;
   const kv = p.kv ?? 0.1;
+  const paramKey = `${physicsDt}:${kpMult}:${kv}`;
+
+  if (entry.initialized) {
+    if (entry.paramKey !== paramKey && entry.baseGainPrm) {
+      model.opt.timestep = physicsDt;
+      for (let a = 0; a < model.nu; a++) {
+        model.actuator_gainprm[a * 10] = entry.baseGainPrm[a] * kpMult;
+        model.actuator_biasprm[a * 10 + 1] = -model.actuator_gainprm[a * 10];
+        model.actuator_biasprm[a * 10 + 2] = -kv;
+      }
+      entry.paramKey = paramKey;
+    }
+    return entry.meta;
+  }
+
+  const baseGainPrm = new Float64Array(model.nu);
+  for (let a = 0; a < model.nu; a++) baseGainPrm[a] = model.actuator_gainprm[a * 10];
+  entry.baseGainPrm = baseGainPrm;
+  entry.paramKey = paramKey;
 
   model.opt.timestep = physicsDt;
   for (let a = 0; a < model.nu; a++) {
-    model.actuator_gainprm[a * 10] *= kpMult;
+    model.actuator_gainprm[a * 10] = baseGainPrm[a] * kpMult;
     model.actuator_biasprm[a * 10 + 1] = -model.actuator_gainprm[a * 10];
     model.actuator_biasprm[a * 10 + 2] = -kv;
   }
@@ -2114,13 +2177,40 @@ async function compileTaskPolicyFn(taskId, genome, suppliedBaseModel, defaultSpe
 const LL_DEFAULT_IN_COORDS = [-0.60, -0.10, -0.35, 0.10, 0.35, 0.60, -0.85, 0.85];
 const LL_DEFAULT_OUT_COORDS = [-0.45, 0.45];
 
+const loadedClassicScripts = new Map();
+
+async function loadClassicScriptInWorker(url) {
+  if (loadedClassicScripts.has(url)) return loadedClassicScripts.get(url);
+  const p = (async () => {
+    if (typeof importScripts === "function") {
+      try {
+        importScripts(url);
+        return;
+      } catch {
+        // Module workers throw TypeError on importScripts — fall through to fetch + eval.
+      }
+    }
+    const resp = await fetch(url, { cache: "force-cache" });
+    if (!resp.ok) throw new Error(`Failed to load worker script ${url} (${resp.status})`);
+    const code = await resp.text();
+    // Execute UMD/classic script in worker global scope (sets self.planck / self.Det*Renderer)
+    new Function(code).call(self);
+  })().catch((err) => {
+    loadedClassicScripts.delete(url);
+    throw err;
+  });
+  loadedClassicScripts.set(url, p);
+  return p;
+}
+
 let lunarPlanckLoaded = false;
 
-function ensureLunarPlanck() {
+async function ensureLunarPlanck() {
   if (lunarPlanckLoaded && self.planck && self.DetLunarRenderer) return;
   const plUrl = new URL(`${basePath}/assets/vendor/planck/planck.min.js`, self.location.href).href;
   const lrUrl = new URL(`${basePath}/assets/lunar_renderer.js`, self.location.href).href;
-  importScripts(plUrl, lrUrl);
+  await loadClassicScriptInWorker(plUrl);
+  await loadClassicScriptInWorker(lrUrl);
   lunarPlanckLoaded = true;
 }
 
@@ -2134,7 +2224,7 @@ async function lunarlanderRollout(
   suppliedBaseModel = null,
   envParams = null
 ) {
-  ensureLunarPlanck();
+  await ensureLunarPlanck();
   const stepActs = includeActs ? [] : null;
   const policyFn = await compileTaskPolicyFn(
     "lunarlander",
@@ -2232,10 +2322,10 @@ async function evaluateLunarLander(genome, seeds, suppliedBaseModel = null, envP
 // --- 4x4 Grid Snake (ported from ~/dl/neat/train_snake.py + PopuLoRA WeightOnlyMLP) ---
 let snakeRendererLoaded = false;
 
-function ensureSnakeRenderer() {
+async function ensureSnakeRenderer() {
   if (snakeRendererLoaded && self.DetSnakeRenderer) return;
   const srUrl = new URL(`${basePath}/assets/snake_renderer.js`, self.location.href).href;
-  importScripts(srUrl);
+  await loadClassicScriptInWorker(srUrl);
   snakeRendererLoaded = true;
 }
 
@@ -2249,7 +2339,7 @@ async function snakeRollout(
   suppliedBaseModel = null,
   envParams = null
 ) {
-  ensureSnakeRenderer();
+  await ensureSnakeRenderer();
   const stepActs = includeActs ? [] : null;
   const policyFn = await compileTaskPolicyFn(
     "snake",
@@ -2873,6 +2963,9 @@ self.addEventListener("message", async (event) => {
       basePath = msg.basePath || "";
       mujocoWasmUrl = msg.mujoco_wasm_url || "";
       cheetahXmlUrl = msg.cheetahXmlUrl || "";
+      if (msg.wasmModule instanceof WebAssembly.Module) {
+        sharedWasmModule = msg.wasmModule;
+      }
       if (msg.warmMujoco && mujocoWasmUrl) {
         const warmSpec = msg.warmTaskId ? taskSpecs[msg.warmTaskId] : null;
         if (warmSpec && warmSpec.scene_manifest) {

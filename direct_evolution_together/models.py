@@ -23,12 +23,12 @@ class Room(models.Model):
 class ExternalEvalResult(models.Model):
     """Unified simulation/evaluation consensus record (crowd WASM/WebGPU peers or researcher workers)."""
 
-    room = models.CharField(max_length=64, db_index=True)
-    goal = models.CharField(max_length=64, db_index=True)
-    island_id = models.IntegerField(default=0, db_index=True)
-    generation = models.IntegerField(default=0, db_index=True)
-    genome_hash = models.CharField(max_length=32, db_index=True)
-    status = models.CharField(max_length=16, default="pending", db_index=True)  # pending | verified | disputed
+    room = models.CharField(max_length=64)
+    goal = models.CharField(max_length=64)
+    island_id = models.IntegerField(default=0)
+    generation = models.IntegerField(default=0)
+    genome_hash = models.CharField(max_length=32)
+    status = models.CharField(max_length=16, default="pending")  # pending | verified | disputed
     attestations_json = models.TextField(default="[]")
     payload_json = models.TextField()
     updated_at = models.DateTimeField(auto_now=True)
@@ -39,6 +39,12 @@ class ExternalEvalResult(models.Model):
                 fields=["room", "goal", "island_id", "generation", "genome_hash"],
                 name="uniq_external_eval",
             )
+        ]
+        indexes = [
+            models.Index(
+                fields=["room", "goal", "island_id", "generation", "status", "id"],
+                name="idx_eval_lookup",
+            ),
         ]
 
     def __str__(self) -> str:
@@ -73,13 +79,16 @@ class ContributorTrust(models.Model):
 class ChatMessage(models.Model):
     """Persisted room chat message."""
 
-    room = models.CharField(max_length=64, db_index=True)
+    room = models.CharField(max_length=64)
     username = models.CharField(max_length=24)
     message = models.TextField(max_length=2000)
-    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         ordering = ["created_at", "id"]
+        indexes = [
+            models.Index(fields=["room", "created_at", "id"], name="idx_chat_room_created_id"),
+        ]
 
     def to_payload(self) -> dict[str, str]:
         return {
@@ -106,9 +115,9 @@ class RoomEvolutionState(models.Model):
 class IslandState(models.Model):
     """Partitioned per-island evolution state so archipelagos (e.g. 250x250) persist in O(1) island rows."""
 
-    room = models.CharField(max_length=64, db_index=True)
-    goal = models.CharField(max_length=64, db_index=True)
-    island_id = models.IntegerField(default=0, db_index=True)
+    room = models.CharField(max_length=64)
+    goal = models.CharField(max_length=64)
+    island_id = models.IntegerField(default=0)
     generation = models.IntegerField(default=0)
     phase = models.CharField(max_length=16, default="voting")
     sim_completed = models.IntegerField(default=0)
@@ -138,15 +147,15 @@ class IslandState(models.Model):
 class IslandMigrationPacket(models.Model):
     """Asynchronous cross-island migration mailbox packet (bounded O(m) migrants per packet)."""
 
-    room = models.CharField(max_length=64, db_index=True)
-    goal = models.CharField(max_length=64, db_index=True)
+    room = models.CharField(max_length=64)
+    goal = models.CharField(max_length=64)
     src_island = models.IntegerField()
-    dst_island = models.IntegerField(db_index=True)
+    dst_island = models.IntegerField()
     src_generation = models.IntegerField(default=0)
     epoch = models.IntegerField(default=0)
     strategy = models.CharField(max_length=32, blank=True, default="")
     topology = models.CharField(max_length=32, blank=True, default="")
-    consumed = models.BooleanField(default=False, db_index=True)
+    consumed = models.BooleanField(default=False)
     consumed_at_gen = models.IntegerField(null=True, blank=True)
     genomes_json = models.TextField()
     created_at = models.DateTimeField(auto_now_add=True)
@@ -156,6 +165,10 @@ class IslandMigrationPacket(models.Model):
             models.Index(
                 fields=["room", "goal", "dst_island", "consumed", "id"],
                 name="idx_migration_inbox",
+            ),
+            models.Index(
+                fields=["room", "goal", "id"],
+                name="idx_migration_room_goal_id",
             ),
         ]
 

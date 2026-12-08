@@ -95,15 +95,37 @@ def render_task_media(
 
     mp4_path = renders_dir / f"{key}.mp4"
     png_path = renders_dir / f"{key}.png"
+    meta_path = renders_dir / f"{key}.meta.json"
 
     with _get_render_lock(key):
+        # Fast disk-cache hit path: skip rollout simulation & cache directory pruning completely!
+        if mp4_path.is_file() and png_path.is_file() and meta_path.is_file():
+            try:
+                import json as _json
+
+                cached_meta = _json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(cached_meta, dict) and "steps" in cached_meta and "return" in cached_meta:
+                    mp4_path.touch()
+                    png_path.touch()
+                    return {
+                        "key": key,
+                        "mp4_rel": f"renders/{key}.mp4",
+                        "png_rel": f"renders/{key}.png",
+                        "seed": seed,
+                        **cached_meta,
+                    }
+            except Exception:
+                pass
+
         rollout = _rollout_cached(spec.task_id, genome, seed=seed, max_steps=spec.max_steps)
+        wrote_file = False
         if not png_path.is_file():
             png_bytes = _render_poster_png(adapter, rollout, spec.max_steps, width=320, height=240)
             tmp_png = renders_dir / f".{key}.{os.getpid()}.png.tmp"
             tmp_png.write_bytes(png_bytes)
             os.chmod(tmp_png, 0o644)
             os.replace(tmp_png, png_path)
+            wrote_file = True
         else:
             png_path.touch()
 
@@ -130,21 +152,34 @@ def render_task_media(
                 writer.close()
             os.chmod(tmp_mp4, 0o644)
             os.replace(tmp_mp4, mp4_path)
+            wrote_file = True
         else:
             mp4_path.touch()
 
-        _prune_media_cache(renders_dir, max_cache_bytes)
+        meta: dict[str, object] = {
+            "steps": int(rollout["steps"]),
+            "return": round(float(rollout["return"]), 2),
+        }
+        if "mean_abs_x" in rollout:
+            meta["mean_abs_x"] = round(float(rollout["mean_abs_x"]), 3)
+        if "distance" in rollout:
+            meta["distance"] = round(float(rollout["distance"]), 2)
+        try:
+            import json as _json
 
-    out: dict[str, object] = {
+            tmp_meta = renders_dir / f".{key}.{os.getpid()}.meta.tmp"
+            tmp_meta.write_text(_json.dumps(meta, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp_meta, meta_path)
+        except OSError:
+            pass
+
+        if wrote_file:
+            _prune_media_cache(renders_dir, max_cache_bytes)
+
+    return {
         "key": key,
         "mp4_rel": f"renders/{key}.mp4",
         "png_rel": f"renders/{key}.png",
-        "steps": int(rollout["steps"]),
-        "return": round(float(rollout["return"]), 2),
         "seed": seed,
+        **meta,
     }
-    if "mean_abs_x" in rollout:
-        out["mean_abs_x"] = round(float(rollout["mean_abs_x"]), 3)
-    if "distance" in rollout:
-        out["distance"] = round(float(rollout["distance"]), 2)
-    return out

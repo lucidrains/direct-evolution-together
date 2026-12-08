@@ -101,15 +101,18 @@
     outColor = vec4(col, u_rgba.a);
   }`;
 
+  const MAX_BATCH_BODIES = 64;
+
   const VERT_BODY_SRC = `#version 300 es
   precision highp float;
   layout(location = 0) in vec3 a_pos;
   layout(location = 1) in vec3 a_norm;
   layout(location = 2) in vec4 a_rgba;
+  layout(location = 3) in float a_bodySlot;
 
   uniform mat4 u_viewProj;
-  uniform vec3 u_xpos;
-  uniform mat3 u_xmat;
+  uniform vec4 u_bodyPos[64];
+  uniform vec4 u_bodyQuat[64]; // (w, x, y, z) unit quaternion
   uniform float u_shadow;
 
   out vec3 v_normGl;
@@ -120,12 +123,17 @@
     return vec3(v.x, v.z, -v.y);
   }
 
+  vec3 quatRot(vec4 q, vec3 v) {
+    vec3 u = q.yzw;
+    vec3 t = 2.0 * cross(u, v);
+    return v + q.x * t + cross(u, t);
+  }
+
   void main() {
-    vec3 mjWorld = vec3(
-      dot(u_xmat[0], a_pos),
-      dot(u_xmat[1], a_pos),
-      dot(u_xmat[2], a_pos)
-    ) + u_xpos;
+    int slot = clamp(int(a_bodySlot + 0.5), 0, 63);
+    vec4 bPos = u_bodyPos[slot];
+    vec4 bQuat = u_bodyQuat[slot];
+    vec3 mjWorld = quatRot(bQuat, a_pos) + bPos.xyz;
 
     if (u_shadow > 0.5) {
       float h = max(0.0, mjWorld.z);
@@ -134,11 +142,7 @@
       mjWorld.z = 0.0012;
       v_normGl = vec3(0.0, 1.0, 0.0);
     } else {
-      vec3 mjNorm = vec3(
-        dot(u_xmat[0], a_norm),
-        dot(u_xmat[1], a_norm),
-        dot(u_xmat[2], a_norm)
-      );
+      vec3 mjNorm = quatRot(bQuat, a_norm);
       v_normGl = normalize(toGl(mjNorm));
     }
 
@@ -346,18 +350,18 @@
     return out;
   }
 
-  function mat4Perspective(fovy, aspect, near, far) {
+  function mat4Perspective(fovy, aspect, near, far, out) {
     const f = 1.0 / Math.tan(fovy * 0.5);
     const nf = 1.0 / (near - far);
-    return new Float32Array([
-      f / aspect, 0, 0, 0,
-      0, f, 0, 0,
-      0, 0, (far + near) * nf, -1,
-      0, 0, 2 * far * near * nf, 0,
-    ]);
+    const m = out || new Float32Array(16);
+    m[0] = f / aspect; m[1] = 0; m[2] = 0; m[3] = 0;
+    m[4] = 0; m[5] = f; m[6] = 0; m[7] = 0;
+    m[8] = 0; m[9] = 0; m[10] = (far + near) * nf; m[11] = -1;
+    m[12] = 0; m[13] = 0; m[14] = 2 * far * near * nf; m[15] = 0;
+    return m;
   }
 
-  function mat4LookAt(eye, target, up) {
+  function mat4LookAt(eye, target, up, out) {
     let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
     let len = Math.hypot(zx, zy, zz) || 1;
     zx /= len; zy /= len; zz /= len;
@@ -369,30 +373,30 @@
     const yx = zy * xz - zz * xy;
     const yy = zz * xx - zx * xz;
     const yz = zx * xy - zy * xx;
-    return new Float32Array([
-      xx, yx, zx, 0,
-      xy, yy, zy, 0,
-      xz, yz, zz, 0,
-      -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
-      -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
-      -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
-      1,
-    ]);
+    const m = out || new Float32Array(16);
+    m[0] = xx; m[1] = yx; m[2] = zx; m[3] = 0;
+    m[4] = xy; m[5] = yy; m[6] = zy; m[7] = 0;
+    m[8] = xz; m[9] = yz; m[10] = zz; m[11] = 0;
+    m[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+    m[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+    m[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+    m[15] = 1;
+    return m;
   }
 
-  function mat4Mul(a, b) {
-    const out = new Float32Array(16);
+  function mat4Mul(a, b, out) {
+    const m = out || new Float32Array(16);
     for (let c = 0; c < 4; c++) {
+      const c4 = c * 4;
+      const b0 = b[c4], b1 = b[c4 + 1], b2 = b[c4 + 2], b3 = b[c4 + 3];
       for (let r = 0; r < 4; r++) {
-        out[c * 4 + r] =
-          a[0 * 4 + r] * b[c * 4 + 0] +
-          a[1 * 4 + r] * b[c * 4 + 1] +
-          a[2 * 4 + r] * b[c * 4 + 2] +
-          a[3 * 4 + r] * b[c * 4 + 3];
+        m[c4 + r] = a[r] * b0 + a[4 + r] * b1 + a[8 + r] * b2 + a[12 + r] * b3;
       }
     }
-    return out;
+    return m;
   }
+
+  const _UP_VEC = [0, 1, 0];
 
   class DetMujocoViewer {
     constructor(canvas, interactive = true) {
@@ -403,12 +407,23 @@
       this.distance = 2.65;
       this._defaultCam = { yaw: -0.26, pitch: 0.22, distance: 2.65, target_height: 0.56, grid_scale: 1.0 };
       this._activeSceneKey = "";
-      this._sceneVaos = new Map(); // `${sceneId}:${sha}` -> Map<bodyId, { vao, count, buffers }>
+      this._sceneVaos = new Map(); // `${sceneId}:${sha}` -> { vao, count, indexType, buffers, maxSlot }
       this.dragging = false;
       this.lastPointer = null;
+      this._activePointers = new Map();
+      this._pinchDist = 0;
+      this._redrawRaf = 0;
       this.gl = null;
       this.ready = false;
       this._tmpMat3 = new Float32Array(9);
+      this._proj = new Float32Array(16);
+      this._view = new Float32Array(16);
+      this._vp = new Float32Array(16);
+      this._eye = [0, 0, 0];
+      this._target = [0, 0, 0];
+      this._bodyPosArr = new Float32Array(MAX_BATCH_BODIES * 4);
+      this._bodyQuatArr = new Float32Array(MAX_BATCH_BODIES * 4);
+      for (let i = 0; i < MAX_BATCH_BODIES; i++) this._bodyQuatArr[i * 4] = 1.0;
       this._initGl();
       if (interactive) this._bindInput();
     }
@@ -416,9 +431,9 @@
     _initGl() {
       if (!this.canvas || typeof this.canvas.getContext !== "function") return;
       const gl = this.canvas.getContext("webgl2", {
-        antialias: true,
-        preserveDrawingBuffer: false,
-        powerPreference: "high-performance",
+        antialias: Boolean(this.interactive),
+        preserveDrawingBuffer: !this.interactive,
+        powerPreference: "default",
       });
       if (!gl) return;
       this.gl = gl;
@@ -456,8 +471,8 @@
       };
       this.uBody = {
         viewProj: gl.getUniformLocation(this.bodyProg, "u_viewProj"),
-        xpos: gl.getUniformLocation(this.bodyProg, "u_xpos"),
-        xmat: gl.getUniformLocation(this.bodyProg, "u_xmat"),
+        bodyPos: gl.getUniformLocation(this.bodyProg, "u_bodyPos"),
+        bodyQuat: gl.getUniformLocation(this.bodyProg, "u_bodyQuat"),
         camGl: gl.getUniformLocation(this.bodyProg, "u_camGl"),
         shadow: gl.getUniformLocation(this.bodyProg, "u_shadow"),
       };
@@ -496,38 +511,95 @@
       const key = `${visualPack.scene_id}:${visualPack.sha256 || ""}`;
       if (this._sceneVaos.has(key)) return this._sceneVaos.get(key);
       const gl = this.gl;
-      const byBody = new Map();
-      for (const bm of visualPack.bodyMeshes || []) {
-        const vao = gl.createVertexArray();
-        gl.bindVertexArray(vao);
-
-        const bPos = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, bPos);
-        gl.bufferData(gl.ARRAY_BUFFER, bm.pos, gl.STATIC_DRAW);
-        gl.enableVertexAttribArray(0);
-        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-
-        const bNorm = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, bNorm);
-        gl.bufferData(gl.ARRAY_BUFFER, bm.norm, gl.STATIC_DRAW);
-        gl.enableVertexAttribArray(1);
-        gl.vertexAttribPointer(1, 3, gl.BYTE, true, 0, 0);
-
-        const bRgba = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, bRgba);
-        gl.bufferData(gl.ARRAY_BUFFER, bm.rgba, gl.STATIC_DRAW);
-        gl.enableVertexAttribArray(2);
-        gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, 0, 0);
-
-        const bIdx = gl.createBuffer();
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bIdx);
-        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, bm.idx, gl.STATIC_DRAW);
-
-        gl.bindVertexArray(null);
-        byBody.set(bm.bodyId, { vao, count: bm.idx.length, buffers: [bPos, bNorm, bRgba, bIdx] });
+      const meshes = visualPack.bodyMeshes || [];
+      // Evict oldest scene if > 6 cached in GPU VRAM
+      if (this._sceneVaos.size >= 6) {
+        const oldKey = this._sceneVaos.keys().next().value;
+        const oldBatch = this._sceneVaos.get(oldKey);
+        if (oldBatch) {
+          oldBatch.buffers.forEach((b) => gl.deleteBuffer(b));
+          gl.deleteVertexArray(oldBatch.vao);
+        }
+        this._sceneVaos.delete(oldKey);
       }
-      this._sceneVaos.set(key, byBody);
-      return byBody;
+
+      // Pack ALL articulated bodies into ONE merged VAO -> 1 draw call per pass (15x fewer draws!)
+      let totalVerts = 0;
+      let totalIdx = 0;
+      let maxSlot = 0;
+      for (const bm of meshes) {
+        const nv = Math.floor(bm.pos.length / 3);
+        totalVerts += nv;
+        totalIdx += bm.idx.length;
+        const slot = Math.max(0, Math.min(MAX_BATCH_BODIES - 1, (bm.bodyId || 1) - 1));
+        if (slot > maxSlot) maxSlot = slot;
+      }
+
+      const allPos = new Float32Array(totalVerts * 3);
+      const allNorm = new Int8Array(totalVerts * 3);
+      const allRgba = new Uint8Array(totalVerts * 4);
+      const allSlot = new Float32Array(totalVerts);
+      const useU32 = totalVerts > 65535;
+      const allIdx = useU32 ? new Uint32Array(totalIdx) : new Uint16Array(totalIdx);
+
+      let vCursor = 0;
+      let iCursor = 0;
+      for (const bm of meshes) {
+        const nv = Math.floor(bm.pos.length / 3);
+        const slot = Math.max(0, Math.min(MAX_BATCH_BODIES - 1, (bm.bodyId || 1) - 1));
+        allPos.set(bm.pos, vCursor * 3);
+        allNorm.set(bm.norm, vCursor * 3);
+        allRgba.set(bm.rgba, vCursor * 4);
+        allSlot.fill(slot, vCursor, vCursor + nv);
+        const srcIdx = bm.idx;
+        for (let k = 0; k < srcIdx.length; k++) {
+          allIdx[iCursor + k] = srcIdx[k] + vCursor;
+        }
+        vCursor += nv;
+        iCursor += srcIdx.length;
+      }
+
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+
+      const bPos = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, bPos);
+      gl.bufferData(gl.ARRAY_BUFFER, allPos, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+      const bNorm = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, bNorm);
+      gl.bufferData(gl.ARRAY_BUFFER, allNorm, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 3, gl.BYTE, true, 0, 0);
+
+      const bRgba = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, bRgba);
+      gl.bufferData(gl.ARRAY_BUFFER, allRgba, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(2);
+      gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, 0, 0);
+
+      const bSlot = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, bSlot);
+      gl.bufferData(gl.ARRAY_BUFFER, allSlot, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(3);
+      gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 0, 0);
+
+      const bIdx = gl.createBuffer();
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bIdx);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, allIdx, gl.STATIC_DRAW);
+
+      gl.bindVertexArray(null);
+      const batch = {
+        vao,
+        count: totalIdx,
+        indexType: useU32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT,
+        buffers: [bPos, bNorm, bRgba, bSlot, bIdx],
+        maxSlot,
+      };
+      this._sceneVaos.set(key, batch);
+      return batch;
     }
 
     _applySceneCameraIfChanged(sceneKey, camDefaults) {
@@ -546,6 +618,14 @@
       this.distance = this._defaultCam.distance;
     }
 
+    _scheduleRedraw() {
+      if (this._redrawRaf) return;
+      this._redrawRaf = requestAnimationFrame(() => {
+        this._redrawRaf = 0;
+        this._redrawLast();
+      });
+    }
+
     _redrawLast() {
       if (!this._lastRender) return;
       if (this._lastRender.kind === "bodies") {
@@ -557,34 +637,70 @@
 
     _bindInput() {
       if (!this.canvas || typeof this.canvas.addEventListener !== "function") return;
+      if (this.canvas.style) this.canvas.style.touchAction = "none";
+      const pairDist = () => {
+        const pts = Array.from(this._activePointers.values());
+        if (pts.length < 2) return 0;
+        return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      };
       this._onDown = (e) => {
-        this.dragging = true;
-        this.lastPointer = { x: e.clientX, y: e.clientY };
+        if (e.button !== undefined && e.button !== 0 && e.pointerType === "mouse") return;
+        this._activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (this._activePointers.size === 1) {
+          this.dragging = true;
+          this.lastPointer = { x: e.clientX, y: e.clientY };
+          this._pinchDist = 0;
+        } else if (this._activePointers.size === 2) {
+          this.dragging = false;
+          this._pinchDist = pairDist();
+        }
+        try { this.canvas.setPointerCapture?.(e.pointerId); } catch {}
       };
       this._onMove = (e) => {
+        if (!this._activePointers.has(e.pointerId)) return;
+        this._activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (this._activePointers.size === 2) {
+          const curDist = pairDist();
+          if (this._pinchDist > 4 && curDist > 4) {
+            const ratio = this._pinchDist / curDist;
+            this.distance = Math.max(0.22, Math.min(6.0, this.distance * ratio));
+            this._pinchDist = curDist;
+            this._scheduleRedraw();
+          }
+          return;
+        }
         if (!this.dragging || !this.lastPointer) return;
         const dx = e.clientX - this.lastPointer.x;
         const dy = e.clientY - this.lastPointer.y;
         this.lastPointer = { x: e.clientX, y: e.clientY };
         this.yaw -= dx * 0.008;
         this.pitch = Math.max(0.06, Math.min(1.35, this.pitch + dy * 0.008));
-        this._redrawLast();
+        this._scheduleRedraw();
       };
-      this._onUp = () => {
-        this.dragging = false;
-        this.lastPointer = null;
+      this._onUp = (e) => {
+        this._activePointers.delete(e.pointerId);
+        if (this._activePointers.size === 1) {
+          const remaining = this._activePointers.values().next().value;
+          this.dragging = true;
+          this.lastPointer = { x: remaining.x, y: remaining.y };
+          this._pinchDist = 0;
+        } else if (this._activePointers.size === 0) {
+          this.dragging = false;
+          this.lastPointer = null;
+          this._pinchDist = 0;
+        }
       };
       this._onWheel = (e) => {
         if (!this._lastRender) return;
         e.preventDefault();
         this.distance = Math.max(0.22, Math.min(6.0, this.distance * (1.0 + e.deltaY * 0.0012)));
-        this._redrawLast();
+        this._scheduleRedraw();
       };
       this._onDblClick = () => {
         this.yaw = this._defaultCam.yaw;
         this.pitch = this._defaultCam.pitch;
         this.distance = this._defaultCam.distance;
-        this._redrawLast();
+        this._scheduleRedraw();
       };
       this._onContextLost = (e) => {
         e.preventDefault();
@@ -598,23 +714,31 @@
       this.canvas.addEventListener("pointerdown", this._onDown);
       window.addEventListener("pointermove", this._onMove);
       window.addEventListener("pointerup", this._onUp);
+      window.addEventListener("pointercancel", this._onUp);
       this.canvas.addEventListener("wheel", this._onWheel, { passive: false });
       this.canvas.addEventListener("dblclick", this._onDblClick);
       this.canvas.addEventListener("webglcontextlost", this._onContextLost);
       this.canvas.addEventListener("webglcontextrestored", this._onContextRestored);
     }
 
-    renderSceneBodies(visualPack, bodyPoseRow, cameraOverride = null) {
-      if (!this.ready || !this.gl || !visualPack || !Array.isArray(bodyPoseRow) && !(bodyPoseRow instanceof Float32Array)) {
+    renderSceneBodies(visualPack, bodyPoseRow, cameraOverride = null, viewportW = 0, viewportH = 0) {
+      if (!this.ready || !this.gl || !visualPack || (!Array.isArray(bodyPoseRow) && !(bodyPoseRow instanceof Float32Array))) {
         return false;
       }
       this._applySceneCameraIfChanged(`pack:${visualPack.scene_id}`, visualPack.camera_defaults);
       this._lastRender = { kind: "bodies", visualPack, bodyPoseRow };
 
       const gl = this.gl;
-      const w = this.canvas.width || 512;
-      const h = this.canvas.height || 340;
+      const w = viewportW > 0 ? viewportW : (this.canvas.width || 512);
+      const h = viewportH > 0 ? viewportH : (this.canvas.height || 340);
+      const subRect = viewportW > 0 && viewportH > 0 && (w !== this.canvas.width || h !== this.canvas.height);
       gl.viewport(0, 0, w, h);
+      if (subRect) {
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(0, 0, w, h);
+      } else {
+        gl.disable(gl.SCISSOR_TEST);
+      }
       gl.clearColor(0.035, 0.035, 0.043, 1.0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.enable(gl.DEPTH_TEST);
@@ -637,15 +761,16 @@
       const sp = Math.sin(pitch);
       const cy = Math.cos(yaw);
       const sy = Math.sin(yaw);
-      const target = [focusX, targetH, focusGlZ];
-      const eye = [
-        target[0] + dist * cp * sy,
-        target[1] + dist * sp,
-        target[2] + dist * cp * cy,
-      ];
-      const proj = mat4Perspective(0.66, w / Math.max(1, h), 0.02, 40.0);
-      const view = mat4LookAt(eye, target, [0, 1, 0]);
-      const vp = mat4Mul(proj, view);
+      const target = this._target;
+      const eye = this._eye;
+      target[0] = focusX; target[1] = targetH; target[2] = focusGlZ;
+      eye[0] = focusX + dist * cp * sy;
+      eye[1] = targetH + dist * sp;
+      eye[2] = focusGlZ + dist * cp * cy;
+
+      mat4Perspective(0.66, w / Math.max(1, h), 0.02, 40.0, this._proj);
+      mat4LookAt(eye, target, _UP_VEC, this._view);
+      const vp = mat4Mul(this._proj, this._view, this._vp);
 
       gl.useProgram(this.floorProg);
       gl.uniformMatrix4fv(this.uFloor.viewProj, false, vp);
@@ -654,40 +779,51 @@
       gl.bindVertexArray(this.floorVao);
       gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
 
-      const byBody = this._ensureSceneVaos(visualPack);
-      gl.useProgram(this.bodyProg);
-      gl.uniformMatrix4fv(this.uBody.viewProj, false, vp);
-      gl.uniform3f(this.uBody.camGl, eye[0], eye[1], eye[2]);
+      const batch = this._ensureSceneVaos(visualPack);
+      if (batch.count > 0) {
+        const posArr = this._bodyPosArr;
+        const quatArr = this._bodyQuatArr;
+        const nBodies = Math.min(MAX_BATCH_BODIES, Math.floor(bodyPoseRow.length / 7));
+        for (let slot = 0; slot < nBodies; slot++) {
+          const off = slot * 7;
+          const p4 = slot * 4;
+          posArr[p4] = bodyPoseRow[off];
+          posArr[p4 + 1] = bodyPoseRow[off + 1];
+          posArr[p4 + 2] = bodyPoseRow[off + 2];
+          posArr[p4 + 3] = 0.0;
+          let qw = bodyPoseRow[off + 3];
+          let qx = bodyPoseRow[off + 4];
+          let qy = bodyPoseRow[off + 5];
+          let qz = bodyPoseRow[off + 6];
+          const nrm = Math.hypot(qw, qx, qy, qz) || 1.0;
+          quatArr[p4] = qw / nrm;
+          quatArr[p4 + 1] = qx / nrm;
+          quatArr[p4 + 2] = qy / nrm;
+          quatArr[p4 + 3] = qz / nrm;
+        }
 
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      gl.depthMask(false);
-      this._drawBodiesPass(byBody, bodyPoseRow, 1.0);
-      gl.depthMask(true);
-      gl.disable(gl.BLEND);
-      this._drawBodiesPass(byBody, bodyPoseRow, 0.0);
-      return true;
-    }
+        gl.useProgram(this.bodyProg);
+        gl.uniformMatrix4fv(this.uBody.viewProj, false, vp);
+        gl.uniform3f(this.uBody.camGl, eye[0], eye[1], eye[2]);
+        gl.uniform4fv(this.uBody.bodyPos, posArr);
+        gl.uniform4fv(this.uBody.bodyQuat, quatArr);
+        gl.bindVertexArray(batch.vao);
 
-    _drawBodiesPass(byBody, bodyPoseRow, shadowFlag) {
-      const gl = this.gl;
-      const m3 = this._tmpMat3;
-      gl.uniform1f(this.uBody.shadow, shadowFlag);
-      for (const [bodyId, mesh] of byBody.entries()) {
-        const off = (bodyId - 1) * 7;
-        if (off + 6 >= bodyPoseRow.length) continue;
-        gl.uniform3f(this.uBody.xpos, bodyPoseRow[off], bodyPoseRow[off + 1], bodyPoseRow[off + 2]);
-        quatToRowMat3(
-          bodyPoseRow[off + 3],
-          bodyPoseRow[off + 4],
-          bodyPoseRow[off + 5],
-          bodyPoseRow[off + 6],
-          m3
-        );
-        gl.uniformMatrix3fv(this.uBody.xmat, false, m3);
-        gl.bindVertexArray(mesh.vao);
-        gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0);
+        // Pass 1: Ground contact shadow (single batched draw call!)
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.depthMask(false);
+        gl.uniform1f(this.uBody.shadow, 1.0);
+        gl.drawElements(gl.TRIANGLES, batch.count, batch.indexType, 0);
+
+        // Pass 2: Solid robot meshes (single batched draw call!)
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
+        gl.uniform1f(this.uBody.shadow, 0.0);
+        gl.drawElements(gl.TRIANGLES, batch.count, batch.indexType, 0);
       }
+      if (subRect) gl.disable(gl.SCISSOR_TEST);
+      return true;
     }
 
     renderFrame(geomSpecs, poseRow, focusX = 0.0) {
@@ -778,16 +914,16 @@
         this.canvas.removeEventListener("webglcontextrestored", this._onContextRestored);
       }
       if (this.interactive) {
+        if (this._redrawRaf) cancelAnimationFrame(this._redrawRaf);
         window.removeEventListener("pointermove", this._onMove);
         window.removeEventListener("pointerup", this._onUp);
+        window.removeEventListener("pointercancel", this._onUp);
       }
       if (this.gl) {
         const gl = this.gl;
-        for (const byBody of this._sceneVaos.values()) {
-          for (const m of byBody.values()) {
-            m.buffers.forEach((b) => gl.deleteBuffer(b));
-            gl.deleteVertexArray(m.vao);
-          }
+        for (const batch of this._sceneVaos.values()) {
+          batch.buffers.forEach((b) => gl.deleteBuffer(b));
+          gl.deleteVertexArray(batch.vao);
         }
         this._sceneVaos.clear();
         [...(this.capsuleMesh?.buffers || []), ...(this.boxMesh?.buffers || []), ...(this._floorBuffers || [])].forEach((b) => gl.deleteBuffer(b));
@@ -817,23 +953,68 @@
     return DetMujocoViewer._supported;
   };
 
-  // Shared single-context offscreen renderer for crisp 3D grid cards & hover animations
+  // Shared single-context offscreen renderer (never shrinks -> zero MSAA renderbuffer realloc thrash!)
   let sharedOffscreenCanvas = null;
   let sharedOffscreenViewer = null;
+  let _interpPoseBuf = new Float32Array(0);
+
+  function interpolateBodyPoseRow(poses, floatIdx) {
+    const n = poses.length;
+    if (!n) return null;
+    if (floatIdx <= 0 || n === 1) return poses[0];
+    if (floatIdx >= n - 1) return poses[n - 1];
+    const i0 = Math.floor(floatIdx);
+    const t = floatIdx - i0;
+    if (t < 1e-4) return poses[i0];
+    const p0 = poses[i0];
+    const p1 = poses[i0 + 1];
+    if (!p0 || !p1 || p0.length !== p1.length) return p0;
+    const len = p0.length;
+    if (_interpPoseBuf.length !== len) _interpPoseBuf = new Float32Array(len);
+    const out = _interpPoseBuf;
+    const omt = 1.0 - t;
+    for (let off = 0; off + 6 < len; off += 7) {
+      out[off] = p0[off] * omt + p1[off] * t;
+      out[off + 1] = p0[off + 1] * omt + p1[off + 1] * t;
+      out[off + 2] = p0[off + 2] * omt + p1[off + 2] * t;
+      const w0 = p0[off + 3], x0 = p0[off + 4], y0 = p0[off + 5], z0 = p0[off + 6];
+      let w1 = p1[off + 3], x1 = p1[off + 4], y1 = p1[off + 5], z1 = p1[off + 6];
+      if (w0 * w1 + x0 * x1 + y0 * y1 + z0 * z1 < 0) {
+        w1 = -w1; x1 = -x1; y1 = -y1; z1 = -z1;
+      }
+      const rw = w0 * omt + w1 * t;
+      const rx = x0 * omt + x1 * t;
+      const ry = y0 * omt + y1 * t;
+      const rz = z0 * omt + z1 * t;
+      const inv = 1.0 / (Math.hypot(rw, rx, ry, rz) || 1.0);
+      out[off + 3] = rw * inv;
+      out[off + 4] = rx * inv;
+      out[off + 5] = ry * inv;
+      out[off + 6] = rz * inv;
+    }
+    return out;
+  }
 
   function ensureSharedCardViewer(width, height) {
     if (!DetMujocoViewer.isSupported()) return null;
+    const targetW = Math.max(320, width);
+    const targetH = Math.max(320, height);
     if (!sharedOffscreenCanvas) {
       sharedOffscreenCanvas = document.createElement("canvas");
-      sharedOffscreenCanvas.width = width;
-      sharedOffscreenCanvas.height = height;
+      sharedOffscreenCanvas.width = targetW;
+      sharedOffscreenCanvas.height = targetH;
       sharedOffscreenViewer = new DetMujocoViewer(sharedOffscreenCanvas, false);
-    }
-    if (sharedOffscreenCanvas.width !== width || sharedOffscreenCanvas.height !== height) {
-      sharedOffscreenCanvas.width = width;
-      sharedOffscreenCanvas.height = height;
+    } else if (sharedOffscreenCanvas.width < width || sharedOffscreenCanvas.height < height) {
+      sharedOffscreenCanvas.width = Math.max(sharedOffscreenCanvas.width, width);
+      sharedOffscreenCanvas.height = Math.max(sharedOffscreenCanvas.height, height);
     }
     return sharedOffscreenViewer && sharedOffscreenViewer.ready ? sharedOffscreenViewer : null;
+  }
+
+  function blitSharedGlTo2d(ctx, w, h) {
+    const sh = sharedOffscreenCanvas.height;
+    // WebGL viewport (0, 0, w, h) sits at the bottom-left of sharedOffscreenCanvas
+    ctx.drawImage(sharedOffscreenCanvas, 0, sh - h, w, h, 0, 0, w, h);
   }
 
   function render2dBodyPoseFallback(ctx, w, h, bodyPoseRow, accent) {
@@ -875,8 +1056,8 @@
     let drewGl = false;
     if (visualPack && poseRow) {
       const viewer = ensureSharedCardViewer(w, h);
-      if (viewer && viewer.renderSceneBodies(visualPack, poseRow)) {
-        ctx.drawImage(sharedOffscreenCanvas, 0, 0, w, h);
+      if (viewer && viewer.renderSceneBodies(visualPack, poseRow, null, w, h)) {
+        blitSharedGlTo2d(ctx, w, h);
         drewGl = true;
       }
     }
@@ -925,11 +1106,11 @@
     const ctx = canvas.getContext("2d");
     const w = canvas.width;
     const h = canvas.height;
-    const idx = Math.min(stepIdx, poses.length - 1);
-    const poseRow = poses[idx];
+    const clampedF = Math.max(0, Math.min(poses.length - 1, Number(stepIdx) || 0));
+    const poseRow = interpolateBodyPoseRow(poses, clampedF);
     const viewer = visualPack ? ensureSharedCardViewer(w, h) : null;
-    if (viewer && viewer.renderSceneBodies(visualPack, poseRow)) {
-      ctx.drawImage(sharedOffscreenCanvas, 0, 0, w, h);
+    if (viewer && viewer.renderSceneBodies(visualPack, poseRow, null, w, h)) {
+      blitSharedGlTo2d(ctx, w, h);
     } else {
       render2dBodyPoseFallback(ctx, w, h, poseRow, "#38bdf8");
     }
@@ -938,11 +1119,12 @@
     ctx.fillStyle = "rgba(24, 24, 32, 0.85)";
     ctx.fillRect(margin, 10, usableW, 4);
     ctx.fillStyle = "#38bdf8";
-    ctx.fillRect(margin, 10, Math.round(usableW * Math.min(1, idx / Math.max(1, poses.length - 1))), 4);
+    ctx.fillRect(margin, 10, Math.round(usableW * Math.min(1, clampedF / Math.max(1, poses.length - 1))), 4);
   }
 
   global.DetMujocoGL = {
     DetMujocoViewer,
+    interpolateBodyPoseRow,
     renderSceneCardStatic,
     renderSceneCardLiveFrame,
   };

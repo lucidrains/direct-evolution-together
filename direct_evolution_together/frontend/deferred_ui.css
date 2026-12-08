@@ -4,6 +4,7 @@
   position: relative;
   overflow-x: auto;
   overflow-y: auto;
+  overscroll-behavior: contain;
   max-height: 440px;
   background:
     radial-gradient(circle at 1px 1px, rgba(255, 255, 255, 0.04) 1px, transparent 0);
@@ -209,7 +210,7 @@
   font-size: 0.76rem;
   color: var(--muted);
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
-  z-index: 60;
+  z-index: 98;
 }
 .toast[hidden] { display: none; }
 .toast code {
@@ -234,13 +235,13 @@
 .toast .close-toast:hover { color: var(--text); }
 .reconnect-overlay {
   position: fixed;
-  inset: 48px 0 0 0;
-  background: rgba(9, 9, 11, 0.72);
+  inset: var(--header-h, 48px) 0 0 0;
+  background: rgba(9, 9, 11, 0.78);
   backdrop-filter: blur(6px);
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 80;
+  z-index: 100;
   padding: 1rem;
 }
 .reconnect-overlay[hidden] { display: none; }
@@ -422,6 +423,7 @@
   max-height: 94vh;
   max-height: 94dvh;
   overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: 14px;
@@ -514,6 +516,7 @@
   max-height: calc(100vh - 2rem);
   max-height: calc(100dvh - 2rem);
   overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: 14px;
@@ -874,16 +877,6 @@
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 0.5rem;
-}
-@media (max-width: 720px) {
-  input[type="text"],
-  input[type="number"],
-  textarea,
-  .ga-param-card .pop-input,
-  .room-field input,
-  .room-field textarea { font-size: 16px; }
-  .name-form .composer-box input[type="text"] { font-size: 0.82rem; }
-  .name-form .composer-box input[type="text"]:focus { font-size: 16px; }
 }
 
 .worker-banner {
