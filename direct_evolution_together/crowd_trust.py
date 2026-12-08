@@ -600,6 +600,75 @@ def submit_eval_attestations(
     }
 
 
+def reconcile_pending_evals_for_quorum(
+    *,
+    room: str,
+    goal: str,
+    generation: int,
+    island_id: int = 0,
+    active_peers: int | None = None,
+    sharded: bool = False,
+    genome_hashes: Iterable[str] | None = None,
+) -> list[dict]:
+    """Promote uncontested pending attestations when effective quorum drops to 1 (e.g. co-peer disconnected)."""
+    trust_cfg = get_config().trust
+    eff_quorum = resolve_effective_quorum(trust_cfg, active_peers=active_peers, sharded=sharded)
+    if eff_quorum > 1:
+        return []
+    eff_island = max(0, int(island_id))
+    hash_filter = {str(h) for h in genome_hashes if h} if genome_hashes is not None else None
+    if hash_filter is not None and not hash_filter:
+        return []
+
+    promoted: list[dict] = []
+    with SQLITE_SYNC_LOCK, transaction.atomic():
+        qs = ExternalEvalResult.objects.filter(
+            room=room,
+            goal=goal,
+            island_id=eff_island,
+            generation=generation,
+            status="pending",
+        )
+        if hash_filter is not None:
+            qs = qs.filter(genome_hash__in=hash_filter)
+        rows = list(qs)
+        if not rows:
+            return []
+        now = timezone.now()
+        dirty: list[ExternalEvalResult] = []
+        for row in rows:
+            atts = _loads_safe(row.attestations_json, list)
+            if not atts:
+                continue
+            cluster = _find_best_cluster(atts, trust_cfg)
+            if len(cluster) < eff_quorum:
+                continue
+            existing_payload = _loads_safe(row.payload_json, dict)
+            eff_summary = _aggregate_cluster(cluster, trust_cfg)
+            entry: dict[str, object] = {
+                **existing_payload,
+                "hash": row.genome_hash,
+                "summary": eff_summary,
+                "trust": {
+                    "status": "verified",
+                    "attestations": len(cluster),
+                    "quorum": eff_quorum,
+                    "authority": bool(existing_payload.get("trust", {}).get("authority")),
+                },
+            }
+            row.status = "verified"
+            row.payload_json = json.dumps(entry, separators=(",", ":"))
+            row.updated_at = now
+            dirty.append(row)
+            promoted.append(entry)
+        if dirty:
+            ExternalEvalResult.objects.bulk_update(dirty, ["status", "payload_json", "updated_at"])
+
+    if promoted:
+        _record_shard_eval_updates(room, goal, generation, promoted, island_id=eff_island)
+    return promoted
+
+
 def fetch_room_eval_map(
     room: str,
     goal: str,

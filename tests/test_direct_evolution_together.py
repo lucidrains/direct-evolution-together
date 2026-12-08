@@ -6715,6 +6715,299 @@ console.log("OK");
     assert subprocess.check_output(["node", str(harness)], text=True).strip() == "OK"
 
 
+@pytest.mark.django_db(transaction=True)
+def test_mobile_swipe_focus_snake_sim_phase_progression_and_quorum(client, settings, tmp_path):
+    """Regression test for mobile Swipe/Focus Snake simulation freeze:
+    1) Goal-scoped peer count ignores lazy peers on other tabs (e.g. Butterfly) so solo Snake peer has quorum=1.
+    2) When a co-peer on Snake disconnects mid-simulation, uncontested pending evals promote on reconcile (disputed stay disputed)
+       and advance phase from simulating -> voting.
+    3) Frontend hydrateCrowdControlGoal runs & posts all genomes even with cardRefs=[] (Swipe/Focus mode),
+       and handleActiveGoalPhaseSync dismisses the Focus wait card on simulating -> voting transitions.
+    4) sim_worker.js awaits ensureSnakeRenderer() and app.js does not fetch mujoco.wasm for non-WASM tasks.
+    """
+    from pathlib import Path
+    import time
+    import urllib.request
+    from direct_evolution_together.crowd_trust import reconcile_pending_evals_for_quorum, submit_eval_attestations
+    from direct_evolution_together.models import ExternalEvalResult
+
+    pkg_dir = Path(ws_bridge.__file__).resolve().parent
+    sim_worker_js = (pkg_dir / "frontend" / "sim_worker.js").read_text(encoding="utf-8")
+    app_js = (pkg_dir / "frontend" / "app.js").read_text(encoding="utf-8")
+
+    # 1. Verify worker & WASM gating fixes
+    assert "async function evaluateSnake(" in sim_worker_js
+    ev_snake_start = sim_worker_js.index("async function evaluateSnake(")
+    assert "await ensureSnakeRenderer();" in sim_worker_js[ev_snake_start : ev_snake_start + 220]
+    assert "const sharedMod = (warmMujoco && mujocoWasmUrl)" in app_js
+
+    # 2. Verify real Node execution of hydrateCrowdControlGoal (cardRefs=[]) & handleActiveGoalPhaseSync
+    h_start = app_js.index("let crowdHydrateToken = 0;")
+    h_end = app_js.index("function sortControlCardRefs(")
+    p_start = app_js.index("function shouldShowFocusWaitCard(")
+    p_end = app_js.index("function renderSwipeDeck(")
+
+    harness = tmp_path / "swipe_sim_phase_harness.mjs"
+    harness.write_text(
+        f"""
+import assert from "node:assert";
+let activeGoalName = "Snake";
+let activeGoalRenderToken = 1;
+let focusMode = true;
+let viewMode = "swipe";
+const initialMaxVotes = 32;
+const crowdConfig = {{ enabled: true, quorum: 1, spot_check_rate: 0.15, shard_shuffle: false }};
+const crowdContributorState = {{ reputation: 0.8, quarantined: false }};
+const crowdSubmittedKeys = new Set();
+const simResultCache = new Map();
+const crowdEvalCache = new Map();
+const swipeState = {{ queue: [0, 1, 2, 3], dragging: false }};
+const goalsByName = new Map();
+const DetClientAssets = {{ isLoaded: () => false }};
+const window = {{ innerHeight: 844 }};
+const document = {{ documentElement: {{ clientHeight: 844 }} }};
+let fullscreenIdx = null;
+let fullscreenNode = null;
+let activeHoverAnim = null;
+
+function goalTaskId(g) {{ return g.task || "snake"; }}
+function getGoalIslandId(g) {{ return Number(g?.island_id || 0); }}
+function islandScopePrefix(gn, gen, iid = 0) {{ return `${{gn}}:${{iid}}:${{gen}}:`; }}
+function goalEvalSeeds(_t, g) {{ return [g.generation * 4, g.generation * 4 + 1, g.generation * 4 + 2, g.generation * 4 + 3]; }}
+function evalTaskCacheKey(t, _ep, seeds) {{ return `${{t}}@${{(seeds || []).join(",")}}`; }}
+function isGoalSharded() {{ return false; }}
+function isSceneTask() {{ return false; }}
+function isWindowedGrid() {{ return false; }}
+function isSwipeViewActive() {{ return true; }}
+function clearGridCardObserver() {{}}
+function hasGenomePayload(g) {{ return Boolean(g && g.adapters); }}
+function getIndividualUuid(g) {{ return g?.uuid || ""; }}
+function getKnownGenomeSha(g) {{ return g?.hash || ""; }}
+async function ensureGenomeSha256(g) {{ return g?.hash || ""; }}
+async function hydrateControlEvalsFromDb() {{}}
+async function fetchCrowdRoomEvals() {{ return []; }}
+function getCachedControlEntry(t, g, ep, seeds) {{ return simResultCache.get(`${{evalTaskCacheKey(t, ep, seeds)}}:${{g.hash}}`) || null; }}
+function getCrowdTrustEntry(gn, gen, g) {{ return crowdEvalCache.get(`${{islandScopePrefix(gn, gen, 0)}}${{g.hash}}`) || null; }}
+function hasSceneReplayPoses() {{ return true; }}
+function buildCompactCrowdReplay() {{ return null; }}
+function updateCrowdTrustPill() {{}}
+function updateCrowdShardBanner() {{}}
+function renderRoundStatus() {{}}
+function renderIndividualsPanel() {{}}
+function refreshControlLineageNodes() {{}}
+function syncCrowdBadgesInDom() {{}}
+function updateVoteCards() {{}}
+function updateSwipeHudAndDock() {{}}
+function hydrateSwipeDeckCards() {{}}
+function countMyActiveVotes() {{ return 0; }}
+function applySummaryToCardBadge() {{}}
+function syncCardLoadingState() {{}}
+function hasWindowedSliceChanged() {{ return false; }}
+function sortControlCardRefs() {{}}
+function applyCardFilter() {{}}
+function renderActiveGoal() {{}}
+function renderFullscreen() {{}}
+function renderSwipeCardCanvas() {{}}
+function startSwipeLiveAnim() {{}}
+
+let hydratedIdxs = [];
+async function ensureGoalGenomesHydrated(goal, idxs) {{
+  hydratedIdxs.push(...idxs);
+  for (const i of idxs) goal.genomes[i].adapters = {{ l0: {{ up: "AA", down: "AA" }} }};
+}}
+
+let evaluatedCount = 0;
+async function evaluateControlGenomes(taskId, genomes, seeds, envParams) {{
+  const tKey = evalTaskCacheKey(taskId, envParams, seeds);
+  return genomes.map((g, i) => {{
+    evaluatedCount += 1;
+    const ent = {{
+      fp: g.hash,
+      summary: {{ primary_value: i + 1.0, badge_text: `+${{i + 1}}.0`, tier: "mid" }},
+      primary_rollout: {{ frames: [[0, 0, 1, 0, 0, 0, 1, 0, 0]] }},
+    }};
+    simResultCache.set(`${{tKey}}:${{g.hash}}`, ent);
+    return ent;
+  }});
+}}
+
+let postedHashes = [];
+async function postCrowdRoomResults(goal, batch) {{
+  for (const it of batch) {{
+    postedHashes.push(it.hash);
+    crowdEvalCache.set(`${{islandScopePrefix(goal.name, goal.generation, 0)}}${{it.hash}}`, {{
+      hash: it.hash,
+      summary: it.summary,
+      trust: {{ status: "verified", attestations: 1, quorum: 1 }},
+    }});
+  }}
+  if (postedHashes.length >= goal.genomes.length) {{
+    const prev = goal.phase;
+    goal.sim_completed = goal.genomes.length;
+    goal.phase = "voting";
+    handleActiveGoalPhaseSync(goal, prev, false);
+  }}
+  return {{ ok: true, goal_verified_count: postedHashes.length, phase: goal.phase }};
+}}
+
+let waitCardMounted = true;
+const swipeDeckWrapEl = {{
+  querySelector(sel) {{
+    if (sel === ".focus-wait-card") return waitCardMounted ? {{}} : null;
+    return null;
+  }},
+}};
+let renderSwipeDeckCalls = [];
+function renderSwipeDeck(goal, forceRebuild) {{
+  renderSwipeDeckCalls.push({{ gen: goal.generation, phase: goal.phase, forceRebuild }});
+  if (goal.phase === "voting") waitCardMounted = false;
+}}
+let toasts = [];
+function showFocusGenToast(msg) {{ toasts.push(msg); }}
+
+{app_js[p_start:p_end]}
+{app_js[h_start:h_end]}
+
+const goal = {{
+  name: "Snake",
+  task: "snake",
+  generation: 1,
+  phase: "simulating",
+  sim_phase_enabled: true,
+  sim_completed: 0,
+  evolving: false,
+  population_size: 4,
+  max_votes_per_user: 4,
+  genomes: [0, 1, 2, 3].map((i) => ({{ id: i + 1, uuid: `0000000${{i}}`, hash: `snake_hash_${{i}}`, kind: "populora" }})),
+}};
+goalsByName.set("Snake", goal);
+
+// Call hydrateCrowdControlGoal with empty cardRefs=[] (exact Swipe/Focus mode call)
+await hydrateCrowdControlGoal(goal, [], {{ renderCard() {{}} }}, 40, {{ crowd_contribute: true, eval_seeds: [0, 1, 2, 3] }}, 1);
+assert.strictEqual(hydratedIdxs.length, 4, "Must hydrate all deferred genomes even when cardRefs=[]");
+assert.strictEqual(evaluatedCount, 4, "Must simulate all 4 genomes when cardRefs=[]");
+assert.strictEqual(postedHashes.length, 4, "Must submit crowd attestations for all 4 genomes");
+assert.strictEqual(goal.phase, "voting", "Goal must transition to voting");
+assert.strictEqual(waitCardMounted, false, "Focus wait card must be dismissed when voting unlocks");
+assert.strictEqual(renderSwipeDeckCalls.length, 1);
+assert.strictEqual(renderSwipeDeckCalls[0].forceRebuild, true);
+assert.ok(toasts.some((t) => t.includes("Gen 1 verified")), "Must show voting-open toast");
+console.log("JS_HARNESS_OK");
+""",
+        encoding="utf-8",
+    )
+    assert subprocess.check_output(["node", str(harness)], text=True).strip() == "JS_HARNESS_OK"
+
+    # 3. Backend: Goal-scoped peer count (lazy peer on Butterfly does not inflate Snake quorum)
+    #    + co-peer disconnect auto-promotion via reconcile_pending_evals_for_quorum & api_crowd_evals
+    admin_pw = "test-peer-admin-pw"
+    settings.ADMIN_PASSWORD = admin_pw
+    with _ws_server(seed=True, pop_size=6, max_votes=6, countdown_ms=200, admin_password=admin_pw) as port:
+        settings.WS_PORT = port
+        # Peer A connects as a lazy browser client on Butterfly (default lobby tab)
+        with connect(f"ws://127.0.0.1:{port}/ws/chat/lobby/?username=deskA&cid=cid_desk_aaa1&lazy=1&focus=Butterfly") as ws_a:
+            _recv_until(ws_a, "evolution_state")
+            # Peer B connects as a lazy mobile client on Snake
+            with connect(f"ws://127.0.0.1:{port}/ws/chat/lobby/?username=mobB&cid=cid_mob_bbb2&lazy=1&focus=Snake") as ws_b:
+                evo_b = _recv_until(ws_b, "evolution_state")
+                snake_g = next(g for g in evo_b["goals"] if g["name"] == "Snake")
+                assert snake_g["phase"] == "simulating"
+
+                # Room has 2 total peers, but ONLY 1 peer on Snake!
+                assert mummy_ws.get_room_peer_count("lobby") == 2
+                assert mummy_ws.get_island_peer_count("lobby", "Snake", 0) == 1
+                assert mummy_ws.get_island_peer_count("lobby", "Butterfly", 0) == 1
+
+                # Production multi-process HTTP endpoint /internal/room-peers/ respects ?goal=Snake
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/internal/room-peers/lobby?goal=Snake&island_id=0",
+                    headers={"X-Admin-Password": admin_pw},
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    assert json.loads(resp.read().decode("utf-8")) == {"ok": True, "peers": 1}
+
+                # Now Peer C ALSO joins Snake -> 2 active peers on Snake -> quorum=2
+                with connect(f"ws://127.0.0.1:{port}/ws/chat/lobby/?username=mobC&cid=cid_mob_ccc3&lazy=1&focus=Snake") as ws_c:
+                    _recv_until(ws_c, "evolution_state")
+                    assert mummy_ws.get_island_peer_count("lobby", "Snake", 0) == 2
+
+                    # Peer B submits all 32 Snake evals while Peer C is connected -> all stay pending (quorum=2)
+                    crowd_items = [
+                        {
+                            "hash": g["hash"],
+                            "summary": {
+                                "primary_value": float(i) * 0.1,
+                                "return": float(i) * 0.1,
+                                "badge_text": f"+{i * 0.1:.1f}",
+                                "primary_display": f"+{i * 0.1:.1f}",
+                                "tier": "mid",
+                            },
+                        }
+                        for i, g in enumerate(snake_g["genomes"])
+                    ]
+                    r_pending = client.post(
+                        "/api/rooms/lobby/crowd/results/",
+                        data=json.dumps({
+                            "goal": "Snake",
+                            "generation": 0,
+                            "peer_id": "peer_mobB",
+                            "results": crowd_items,
+                        }),
+                        content_type="application/json",
+                    )
+                    assert r_pending.status_code == 200
+                    pdata = r_pending.json()
+                    assert pdata["quorum"] == 2
+                    assert pdata["verified_count"] == 0
+                    assert pdata["phase"] == "simulating"
+
+                # Wait briefly for Peer C's socket disconnect to register (leaving only Peer B on Snake)
+                deadline = time.time() + 5.0
+                while time.time() < deadline and mummy_ws.get_island_peer_count("lobby", "Snake", 0) != 1:
+                    time.sleep(0.05)
+                assert mummy_ws.get_island_peer_count("lobby", "Snake", 0) == 1
+
+                # Poll GET /api/rooms/lobby/crowd/evals/ -> promotes pending rows & transitions Snake to voting!
+                r_evals = client.get("/api/rooms/lobby/crowd/evals/?goal=Snake&generation=0&active_only=1")
+                assert r_evals.status_code == 200
+                edata = r_evals.json()
+                assert edata["quorum"] == 1
+                assert edata["phase"] == "voting"
+                assert edata["completed_count"] == len(snake_g["genomes"])
+
+                vu = _recv_until(ws_b, "votes_updated", timeout=5.0)
+                assert vu["goal"] == "Snake"
+                assert vu["phase"] == "voting"
+
+    # 4. Verify disputed evaluations (2 disagreeing peers) are NOT blindly promoted when quorum drops to 1
+    disputed_hash = "disp1122334455667788"
+    submit_eval_attestations(
+        room="disp-room",
+        goal="Snake",
+        generation=0,
+        results=[{"hash": disputed_hash, "summary": {"primary_value": 1.0, "badge_text": "+1.0"}}],
+        contributor_id="peer_a",
+        active_peers=2,
+    )
+    submit_eval_attestations(
+        room="disp-room",
+        goal="Snake",
+        generation=0,
+        results=[{"hash": disputed_hash, "summary": {"primary_value": 99.0, "badge_text": "+99.0"}}],
+        contributor_id="peer_b",
+        active_peers=2,
+    )
+    row_before = ExternalEvalResult.objects.get(room="disp-room", goal="Snake", genome_hash=disputed_hash)
+    assert row_before.status == "disputed"
+    promoted_disp = reconcile_pending_evals_for_quorum(
+        room="disp-room", goal="Snake", generation=0, active_peers=1
+    )
+    assert promoted_disp == []
+    row_after = ExternalEvalResult.objects.get(room="disp-room", goal="Snake", genome_hash=disputed_hash)
+    assert row_after.status == "disputed"
+
+
+
 
 
 

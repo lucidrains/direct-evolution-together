@@ -1993,7 +1993,7 @@
           w.addEventListener("error", (ev) => {
             resetSimWorkerSlot(slot, ev.message || "Worker runtime error");
           });
-          const sharedMod = warmMujoco || mujocoWasmUrl ? await getSharedMujocoWasmModule().catch(() => null) : null;
+          const sharedMod = (warmMujoco && mujocoWasmUrl) ? await getSharedMujocoWasmModule().catch(() => null) : null;
           const res = await callSimWorkerSlot(slot, "init", {
             task_specs: taskSpecs,
             basePath,
@@ -2419,19 +2419,45 @@
         }
       }
 
+      function syncGoalPhaseFromCrowdResponse(goal, data, reqGen, reqIid) {
+        if (!goal || !data || !data.ok) return;
+        if (goal.generation !== reqGen || getGoalIslandId(goal) !== reqIid) return;
+        const prevPhase = goal.phase;
+        const prevEvolving = Boolean(goal.evolving);
+        const srvDone = typeof data.goal_verified_count === "number"
+          ? data.goal_verified_count
+          : (typeof data.completed_count === "number" ? data.completed_count : null);
+        if (srvDone !== null && srvDone > Number(goal.sim_completed || 0)) {
+          goal.sim_completed = srvDone;
+        }
+        if (typeof data.phase === "string" && data.phase) {
+          if (data.phase === "voting" && goal.phase === "simulating") {
+            goal.phase = "voting";
+          } else if (data.phase === "evolving" && !goal.evolving) {
+            goal.phase = "evolving";
+            goal.evolving = true;
+          }
+        }
+        if (goal === goalsByName.get(activeGoalName)) {
+          handleActiveGoalPhaseSync(goal, prevPhase, prevEvolving);
+        }
+      }
+
       async function fetchCrowdRoomEvals(goal) {
         if (!goal) return [];
+        const reqGen = goal.generation;
         const iid = getGoalIslandId(goal);
-        const url = `${basePath}/api/rooms/${encodeURIComponent(roomName)}/crowd/evals/?goal=${encodeURIComponent(goal.name)}&island_id=${encodeURIComponent(iid)}&generation=${encodeURIComponent(goal.generation)}&active_only=1`;
+        const url = `${basePath}/api/rooms/${encodeURIComponent(roomName)}/crowd/evals/?goal=${encodeURIComponent(goal.name)}&island_id=${encodeURIComponent(iid)}&generation=${encodeURIComponent(reqGen)}&active_only=1`;
         try {
           const res = await fetch(url);
           const data = await res.json().catch(() => ({}));
           if (res.ok && data.ok && Array.isArray(data.items)) {
-            goal._lastCrowdFetchGen = goal.generation;
+            goal._lastCrowdFetchGen = reqGen;
             goal._lastCrowdFetchPerf = performance.now();
-            ingestCrowdEvalItems(goal.name, goal.generation, data.items, data.quorum, iid);
+            ingestCrowdEvalItems(goal.name, reqGen, data.items, data.quorum, iid);
             if (Array.isArray(data.rankings)) goal._crowdRankings = data.rankings;
-            DetClientAssets.setGoalState(goal.name, { evalsLoaded: true, generation: Number(goal.generation || 0) });
+            DetClientAssets.setGoalState(goal.name, { evalsLoaded: true, generation: Number(reqGen || 0) });
+            syncGoalPhaseFromCrowdResponse(goal, data, reqGen, iid);
             return data.items;
           }
         } catch {}
@@ -2440,6 +2466,7 @@
 
       async function postCrowdRoomResults(goal, results) {
         if (!goal || !Array.isArray(results) || !results.length || crowdContributorState.quarantined) return null;
+        const reqGen = goal.generation;
         const iid = getGoalIslandId(goal);
         try {
           const res = await fetch(`${basePath}/api/rooms/${encodeURIComponent(roomName)}/crowd/results/`, {
@@ -2451,7 +2478,7 @@
             body: JSON.stringify({
               goal: goal.name,
               island_id: iid,
-              generation: goal.generation,
+              generation: reqGen,
               results,
             }),
           });
@@ -2462,7 +2489,7 @@
             }
             crowdContributorState.quarantined = Boolean(data.quarantined);
             if (Array.isArray(data.items)) {
-              ingestCrowdEvalItems(goal.name, goal.generation, data.items, null, iid);
+              ingestCrowdEvalItems(goal.name, reqGen, data.items, data.quorum, iid);
             }
             if (Array.isArray(data.rankings)) {
               goal._crowdRankings = data.rankings;
@@ -2471,6 +2498,7 @@
               updateCrowdTrustPill(goal);
               updateCrowdShardBanner(goal);
             }
+            syncGoalPhaseFromCrowdResponse(goal, data, reqGen, iid);
             return data;
           }
         } catch {}
@@ -5007,17 +5035,21 @@
 
         if (goal.sim_phase_enabled && goal.phase === "simulating") {
           const simTotal = Math.max(1, Number(goal.sim_total || popLen || 1));
-          const { verified: crowdVerified } = countGoalCrowdProgress(goal);
+          const { verified: crowdVerified, done: crowdDone } = countGoalCrowdProgress(goal);
           const simDone = Math.min(simTotal, crowdVerified);
           const simPct = Math.max(4, Math.min(100, (simDone / simTotal) * 100));
-          roundVoteText.textContent = `${phasePrefix}Simulating (${simDone}/${simTotal} verified)`;
+          const pendingSuffix = crowdDone > simDone ? ` \u00b7 ${crowdDone}/${simTotal} local` : "";
+          roundVoteText.textContent = `${phasePrefix}Simulating (${simDone}/${simTotal} verified${pendingSuffix})`;
           roundTimerEl.textContent = goal.auto_evolve
             ? "Auto-evolving once verified..."
             : "Voting unlocks when verified";
           roundTimerEl.className = "round-timer waiting";
           roundProgressEl.style.width = `${simPct}%`;
           roundProgressEl.classList.remove("counting");
-          syncFocusBar(goal, { roundPill: `Sim ${simDone}/${simTotal}`, statusText: `Simulating candidates (${simDone}/${simTotal} verified)...`, pct: simPct, counting: false });
+          const waitText = crowdDone > simDone
+            ? `Simulating candidates (${simDone}/${simTotal} verified \u00b7 ${crowdDone}/${simTotal} simulated)...`
+            : `Simulating candidates (${simDone}/${simTotal} verified)...`;
+          syncFocusBar(goal, { roundPill: `Sim ${simDone}/${simTotal}`, statusText: waitText, pct: simPct, counting: false });
           stopRoundStatusTimer();
           return false;
         }
@@ -6068,6 +6100,7 @@
         if (goal) {
           syncSwipeQueue(goal, true);
         }
+        activeGoalRenderToken += 1;
         renderActiveGoal(true);
         syncFocusBar(goal);
         if (goal) renderIndividualsPanel(goal);
@@ -6138,6 +6171,7 @@
         } else {
           stopSwipeLiveAnim();
         }
+        activeGoalRenderToken += 1;
         renderActiveGoal(true);
         if (goal) renderIndividualsPanel(goal);
       }
@@ -6640,7 +6674,7 @@
         const entry = isCtrl
           ? (taskId === "external"
             ? getExternalEvalEntry(goal.name, goal.generation, genome)
-            : (getCachedControlEntry(taskId, genome, envParams) || (spec.crowd_contribute ? getCrowdTrustEntry(goal.name, goal.generation, genome) : null)))
+            : (getCachedControlEntry(taskId, genome, envParams, goalEvalSeeds(taskId, goal)) || (spec.crowd_contribute ? getCrowdTrustEntry(goal.name, goal.generation, genome) : null)))
           : null;
         const summary = entry ? entry.summary : null;
         const v = (goal.votes && goal.votes[idx]) || { up: 0, down: 0, score: 0 };
@@ -6903,10 +6937,17 @@
         ]);
         if (isStale()) return;
 
-        const missingIdxs = sharded ? [] : topIdxs.filter((idx) => {
+        const crowdBgActive = Boolean(
+          spec.crowd_contribute &&
+          crowdConfig.enabled &&
+          !sharded &&
+          goal.sim_phase_enabled &&
+          goal.phase === "simulating"
+        );
+        const missingIdxs = (sharded || crowdBgActive) ? [] : topIdxs.filter((idx) => {
           const g = goal.genomes[idx];
           if (!g || !hasGenomePayload(g)) return false;
-          const localEnt = getCachedControlEntry(taskId, g, envParams);
+          const localEnt = getCachedControlEntry(taskId, g, envParams, evalSeeds);
           if (localEnt && (!isSceneTask(taskId) || hasSceneReplayPoses(localEnt))) return false;
           const crowdEnt = spec.crowd_contribute ? getCrowdTrustEntry(goal.name, goal.generation, g) : null;
           return !(crowdEnt && crowdEnt.primary_rollout);
@@ -6914,7 +6955,7 @@
 
         if (missingIdxs.length > 0) {
           try {
-            await evaluateControlGenomes(taskId, missingIdxs.map((i) => goal.genomes[i]), null, envParams);
+            await evaluateControlGenomes(taskId, missingIdxs.map((i) => goal.genomes[i]), evalSeeds, envParams, { respectSharedSeed: true });
           } catch {}
           if (isStale()) return;
         }
@@ -6925,7 +6966,7 @@
           const cardEl = swipeDeckWrapEl.querySelector(`.swipe-card:not(.is-outgoing)[data-idx="${idx}"]`);
           const cvs = cardEl && cardEl.querySelector("canvas");
           if (!g || !cardEl || !cvs) return;
-          const ent = getCachedControlEntry(taskId, g, envParams)
+          const ent = getCachedControlEntry(taskId, g, envParams, evalSeeds)
             || (spec.crowd_contribute ? getCrowdTrustEntry(goal.name, goal.generation, g) : null);
           renderSwipeCardCanvas(goal, g, cvs, ent, depth === 0);
           const metricPill = cardEl.querySelector(".swipe-metric-pill");
@@ -6935,10 +6976,41 @@
               ent.summary.tier === "solved" ? " is-metric-solved" : ent.summary.tier === "mid" ? " is-metric-mid" : " is-muted"
             );
           }
+          const subEl = cardEl.querySelector(".swipe-card-sub");
+          if (subEl && ent && ent.summary && ent.summary.secondary_text) {
+            subEl.textContent = `${ent.summary.primary_display || ""} \u00b7 ${ent.summary.secondary_text}`;
+          }
           if (depth === 0 && ent && ent.primary_rollout) {
             startSwipeLiveAnim(g, cvs, maxSteps, taskId, envParams);
           }
         });
+      }
+
+      function shouldShowFocusWaitCard(goal) {
+        if (!focusMode || !goal) return false;
+        const maxVotesPerUser = goal.max_votes_per_user || initialMaxVotes || 5;
+        const atVoteCap = countMyActiveVotes(goal) >= maxVotesPerUser;
+        const simLocked = Boolean(goal.sim_phase_enabled && goal.phase === "simulating");
+        return Boolean(goal.evolving || goal.phase === "evolving" || simLocked || atVoteCap || swipeState.queue.length === 0);
+      }
+
+      function handleActiveGoalPhaseSync(goal, prevPhase, prevEvolving) {
+        if (!goal || goal !== goalsByName.get(activeGoalName)) return;
+        updateVoteCards();
+        if (!isSwipeViewActive(goal)) return;
+        const unlockedVoting = prevPhase === "simulating" && goal.phase === "voting";
+        const phaseChanged = prevPhase !== goal.phase || prevEvolving !== Boolean(goal.evolving);
+        const hasWaitCard = Boolean(swipeDeckWrapEl && swipeDeckWrapEl.querySelector(".focus-wait-card"));
+        const wantWaitCard = shouldShowFocusWaitCard(goal);
+        if (unlockedVoting || (focusMode && (phaseChanged || hasWaitCard !== wantWaitCard))) {
+          renderSwipeDeck(goal, unlockedVoting || (focusMode && hasWaitCard && !wantWaitCard));
+          if (focusMode && unlockedVoting) {
+            showFocusGenToast(`Gen ${goal.generation} verified \u2014 voting open!`);
+          }
+        } else if (phaseChanged && !focusMode) {
+          updateSwipeHudAndDock(goal);
+          if (!swipeState.dragging) hydrateSwipeDeckCards(goal);
+        }
       }
 
       function renderSwipeDeck(goal, forceRebuild = false, rewindFromDir = 0) {
@@ -7043,11 +7115,13 @@
                 activeGoalName = nextGoalName;
                 showFocusGenToast(`Switched to ${nextGoalName}`);
                 requestGoalSelection(nextGoalName, false);
+                activeGoalRenderToken += 1;
                 renderActiveGoal(true);
                 return;
               }
             }
 
+            const shardedWait = simLocked && isGoalSharded(goal);
             const title = goal.evolving || goal.phase === "evolving"
               ? `Breeding Generation ${Number(goal.generation || 0) + 1}...`
               : simLocked
@@ -7055,9 +7129,11 @@
                 : atVoteCap
                   ? `Round complete (${myActiveVotes}/${maxVotesPerUser})`
                   : `All caught up for Gen ${Number(goal.generation || 0)}`;
-            const sub = simLocked
-              ? "Running browser simulations in the background. The next card will appear automatically once verified."
-              : "Stay on this screen \u2014 the next generation will load automatically as soon as the round advances.";
+            const sub = shardedWait
+              ? "Large population is sharded across peers. Tap below to help simulate shards in your browser, or wait for peers to finish."
+              : simLocked
+                ? "Running browser simulations in the background. The next card will appear automatically once verified."
+                : "Stay on this screen \u2014 the next generation will load automatically as soon as the round advances.";
             const waitCard = document.createElement("div");
             waitCard.className = "focus-wait-card";
             waitCard.innerHTML =
@@ -7066,6 +7142,25 @@
               `<div id="focus-wait-status" class="focus-wait-status">${roundTimerEl ? roundTimerEl.textContent : "Waiting for next generation..."}</div>` +
               '<div class="focus-wait-track" aria-hidden="true"><div id="focus-wait-fill" class="focus-wait-fill"></div></div>' +
               `<p class="focus-wait-sub">${sub}</p>`;
+            if (shardedWait) {
+              const shardActions = document.createElement("div");
+              shardActions.className = "swipe-empty-actions";
+              const simShardBtn = document.createElement("button");
+              simShardBtn.type = "button";
+              simShardBtn.textContent = crowdAutoSimActive ? "Auto-sim running..." : "Auto-sim shards";
+              simShardBtn.disabled = crowdAutoSimActive;
+              simShardBtn.addEventListener("click", () => {
+                if (!crowdAutoSimActive) {
+                  crowdAutoSimActive = true;
+                  simShardBtn.textContent = "Auto-sim running...";
+                  simShardBtn.disabled = true;
+                  updateCrowdShardBanner(goal);
+                  runCrowdAutoSimLoop();
+                }
+              });
+              shardActions.appendChild(simShardBtn);
+              waitCard.appendChild(shardActions);
+            }
             const outgoing = Array.from(swipeDeckWrapEl.querySelectorAll(".swipe-card.is-outgoing"));
             const f = document.createDocumentFragment();
             f.appendChild(waitCard);
@@ -7456,6 +7551,7 @@
             pendingWsGenomeHydrations.set(wsKey, {
               goal: goal.name,
               generation: goal.generation,
+              indices: chunk,
               promise,
               resolve: (ok) => {
                 clearTimeout(timer);
@@ -7916,7 +8012,19 @@
         };
       }
 
-      async function hydrateCrowdControlGoal(goalSnap, cardRefs, renderer, maxSteps, spec, renderTokenSnap) {
+      let crowdHydrateToken = 0;
+      let simPhasePollTimer = 0;
+
+      function clearSimPhasePollTimer() {
+        if (simPhasePollTimer) {
+          clearTimeout(simPhasePollTimer);
+          simPhasePollTimer = 0;
+        }
+      }
+
+      async function hydrateCrowdControlGoal(goalSnap, cardRefs, renderer, maxSteps, spec, renderTokenSnap, retryAttempt = 0) {
+        const hydrateToken = ++crowdHydrateToken;
+        clearSimPhasePollTimer();
         const taskId = goalTaskId(goalSnap);
         const envParams = goalSnap.env_params || null;
         const evalSeeds = goalEvalSeeds(taskId, goalSnap) || spec.eval_seeds || [0, 1];
@@ -7924,12 +8032,22 @@
         const crowdEnabled = Boolean(spec.crowd_contribute && crowdConfig.enabled);
         const sharded = isGoalSharded(goalSnap);
         const sceneTask = isSceneTask(taskId);
-        const isStale = () => renderTokenSnap !== activeGoalRenderToken || goalsByName.get(activeGoalName) !== goalSnap;
+        const hasDomCards = Array.isArray(cardRefs) && cardRefs.length > 0;
+        const evalRefs = hasDomCards
+          ? cardRefs
+          : (Array.isArray(goalSnap.genomes)
+            ? goalSnap.genomes.map((genome, idx) => ({ idx, genome, card: null, canvas: null, simBadge: null }))
+            : []);
+        const isStale = () => (
+          hydrateToken !== crowdHydrateToken ||
+          renderTokenSnap !== activeGoalRenderToken ||
+          goalsByName.get(activeGoalName) !== goalSnap
+        );
         clearGridCardObserver();
 
         // Stage A: Lightweight SHA + IndexedDB + Crowd Room Evals ONLY (zero WASM / physics / baseModel downloads!)
         const windowed = isWindowedGrid(goalSnap);
-        const shaTargets = windowed ? cardRefs.map((r) => r.genome) : goalSnap.genomes;
+        const shaTargets = (windowed && hasDomCards) ? cardRefs.map((r) => r.genome) : goalSnap.genomes;
         const recentFetch = goalSnap._lastCrowdFetchGen === goalSnap.generation
           && (performance.now() - Number(goalSnap._lastCrowdFetchPerf || 0)) < 800;
         await Promise.all([
@@ -7939,13 +8057,14 @@
         ]);
         if (isStale()) return;
 
+        const scopePfx = islandScopePrefix(goalSnap.name, goalSnap.generation, getGoalIslandId(goalSnap));
         const pendingCrowdPosts = [];
         const maybeQueueCrowdPost = (genome, localEnt, crowdEnt) => {
           const summary = localEnt && localEnt.summary;
           if (!summary || !crowdEnabled || crowdContributorState.quarantined) return;
           const sha = getKnownGenomeSha(genome);
           if (!sha) return;
-          const subKey = `${goalSnap.name}:${goalSnap.generation}:${sha}`;
+          const subKey = `${scopePfx}${sha}`;
           if (crowdSubmittedKeys.has(subKey)) return;
           const isVerified = Boolean(crowdEnt && crowdEnt.trust && crowdEnt.trust.status === "verified");
           const rate = Number(crowdConfig.spot_check_rate ?? 0.15);
@@ -7957,18 +8076,20 @@
             }
             const replay = buildCompactCrowdReplay(localEnt);
             if (replay) item.replay = replay;
-            pendingCrowdPosts.push(item);
+            pendingCrowdPosts.push({ item, subKey });
           }
         };
 
-        cardRefs.forEach((r) => {
-          const localEnt = getCachedControlEntry(taskId, r.genome, envParams);
+        evalRefs.forEach((r) => {
+          const localEnt = getCachedControlEntry(taskId, r.genome, envParams, evalSeeds);
           const crowdEnt = crowdEnabled ? getCrowdTrustEntry(goalSnap.name, goalSnap.generation, r.genome) : null;
           const eff = localEnt || crowdEnt;
           if (eff && (!sceneTask || hasSceneReplayPoses(eff))) {
-            delete r.simBadge.dataset.queued;
-            applySummaryToCardBadge(r.simBadge, eff.summary, taskId, maxSteps, spec, crowdEnt ? crowdEnt.trust : null);
-            renderer.renderCard(r.genome, r.canvas, eff);
+            if (r.simBadge) {
+              delete r.simBadge.dataset.queued;
+              applySummaryToCardBadge(r.simBadge, eff.summary, taskId, maxSteps, spec, crowdEnt ? crowdEnt.trust : null);
+            }
+            if (r.canvas) renderer.renderCard(r.genome, r.canvas, eff);
           } else if (r.simBadge) {
             if (sharded) {
               delete r.simBadge.dataset.queued;
@@ -7981,7 +8102,7 @@
               r.simBadge.title = "Evaluating policy locally...";
             }
           }
-          syncCardLoadingState(r.card, taskId, eff, envParams, sharded && !eff);
+          if (r.card) syncCardLoadingState(r.card, taskId, eff, envParams, sharded && !eff);
           if (localEnt) {
             maybeQueueCrowdPost(r.genome, localEnt, crowdEnt);
           }
@@ -7992,48 +8113,119 @@
         renderIndividualsPanel(goalSnap);
         refreshControlLineageNodes(goalSnap);
 
+        const refreshMountedSwipeCardsForIndices = (indices) => {
+          if (hasDomCards || !isSwipeViewActive(goalSnap) || swipeState.dragging || !swipeDeckWrapEl) return;
+          const idxSet = new Set(indices);
+          const visible = swipeState.queue.slice(0, 3);
+          visible.forEach((vIdx, depth) => {
+            if (!idxSet.has(vIdx)) return;
+            const g = goalSnap.genomes[vIdx];
+            const cardEl = swipeDeckWrapEl.querySelector(`.swipe-card:not(.is-outgoing)[data-idx="${vIdx}"]`);
+            const cvs = cardEl && cardEl.querySelector("canvas");
+            if (!g || !cardEl || !cvs) return;
+            const ent = getCachedControlEntry(taskId, g, envParams, evalSeeds)
+              || (crowdEnabled ? getCrowdTrustEntry(goalSnap.name, goalSnap.generation, g) : null);
+            if (!ent) return;
+            renderSwipeCardCanvas(goalSnap, g, cvs, ent, depth === 0);
+            const metricPill = cardEl.querySelector(".swipe-metric-pill");
+            if (metricPill && ent.summary) {
+              metricPill.textContent = ent.summary.badge_text || ent.summary.primary_display || "ready";
+              metricPill.className = "swipe-pill swipe-metric-pill" + (
+                ent.summary.tier === "solved" ? " is-metric-solved" : ent.summary.tier === "mid" ? " is-metric-mid" : " is-muted"
+              );
+            }
+            const subEl = cardEl.querySelector(".swipe-card-sub");
+            if (subEl && ent.summary && ent.summary.secondary_text) {
+              subEl.textContent = `${ent.summary.primary_display || ""} \u00b7 ${ent.summary.secondary_text}`;
+            }
+            if (depth === 0 && ent.primary_rollout) {
+              startSwipeLiveAnim(g, cvs, maxSteps, taskId, envParams);
+            }
+          });
+        };
+
         const sortAndFinalize = () => {
           if (isStale()) return;
-          if (hasWindowedSliceChanged(goalSnap, cardRefs) && !activeHoverAnim) {
-            renderActiveGoal(true);
-            return;
+          if (hasDomCards) {
+            if (hasWindowedSliceChanged(goalSnap, cardRefs) && !activeHoverAnim) {
+              renderActiveGoal(true);
+              return;
+            }
+            const summariesByIdx = {};
+            cardRefs.forEach((r) => {
+              const ent = getCachedControlEntry(taskId, r.genome, envParams, evalSeeds)
+                || (crowdEnabled ? getCrowdTrustEntry(goalSnap.name, goalSnap.generation, r.genome) : null);
+              summariesByIdx[r.idx] = ent ? ent.summary : null;
+            });
+            if (controlSortMode === "steps") {
+              sortControlCardRefs(cardRefs, summariesByIdx);
+              applyCardFilter(false);
+            }
           }
-          const summariesByIdx = {};
-          cardRefs.forEach((r) => {
-            const ent = getCachedControlEntry(taskId, r.genome, envParams)
-              || (crowdEnabled ? getCrowdTrustEntry(goalSnap.name, goalSnap.generation, r.genome) : null);
-            summariesByIdx[r.idx] = ent ? ent.summary : null;
-          });
-          if (controlSortMode === "steps") {
-            sortControlCardRefs(cardRefs, summariesByIdx);
-            applyCardFilter(false);
-          }
+          renderRoundStatus();
           renderIndividualsPanel(goalSnap);
+          if (!hasDomCards && isSwipeViewActive(goalSnap) && !swipeState.dragging && swipeDeckWrapEl && swipeDeckWrapEl.querySelector(".swipe-card")) {
+            hydrateSwipeDeckCards(goalSnap);
+          }
           if (fullscreenIdx !== null || fullscreenNode !== null) renderFullscreen();
         };
 
+        let crowdPostChain = Promise.resolve();
+        let hadPostFailure = false;
         const flushCrowdPostsAsync = () => {
           if (!crowdEnabled || !pendingCrowdPosts.length) return;
-          const batch = pendingCrowdPosts.splice(0, pendingCrowdPosts.length);
-          postCrowdRoomResults(goalSnap, batch)
-            .then(() => {
-              if (!isStale()) syncCrowdBadgesInDom(goalSnap);
-            })
-            .catch(() => {});
+          const entries = pendingCrowdPosts.splice(0, pendingCrowdPosts.length);
+          const batch = entries.map((e) => e.item);
+          crowdPostChain = crowdPostChain.then(async () => {
+            if (isStale()) return;
+            const ack = await postCrowdRoomResults(goalSnap, batch);
+            if (!ack) {
+              hadPostFailure = true;
+              for (const e of entries) crowdSubmittedKeys.delete(e.subKey);
+              return;
+            }
+            if (!isStale()) syncCrowdBadgesInDom(goalSnap);
+          }).catch(() => {
+            hadPostFailure = true;
+            for (const e of entries) crowdSubmittedKeys.delete(e.subKey);
+          });
+        };
+
+        const scheduleSimPhaseWatch = () => {
+          if (isStale() || !crowdEnabled || !goalSnap.sim_phase_enabled || goalSnap.phase !== "simulating" || sharded) return;
+          if (hadPostFailure && retryAttempt < 4) {
+            simPhasePollTimer = setTimeout(() => {
+              simPhasePollTimer = 0;
+              if (isStale() || goalSnap.phase !== "simulating") return;
+              hydrateCrowdControlGoal(goalSnap, cardRefs, renderer, maxSteps, spec, renderTokenSnap, retryAttempt + 1).catch(() => {});
+            }, 1800 * (retryAttempt + 1));
+            return;
+          }
+          // Poll crowd evals while awaiting multi-peer quorum so peer disconnects or missed WS broadcasts still unlock voting.
+          const pollOnce = async () => {
+            simPhasePollTimer = 0;
+            if (isStale() || goalSnap.phase !== "simulating") return;
+            await fetchCrowdRoomEvals(goalSnap);
+            if (isStale() || goalSnap.phase !== "simulating") return;
+            syncCrowdBadgesInDom(goalSnap);
+            simPhasePollTimer = setTimeout(pollOnce, 2500);
+          };
+          simPhasePollTimer = setTimeout(pollOnce, 2500);
         };
 
         if (sharded) {
           sortAndFinalize();
           flushCrowdPostsAsync();
+          await crowdPostChain;
           return;
         }
 
         // Stage B: Determine whether any candidate actually needs local WASM simulation.
         // Never cold-boot 15MB+ WASM/physics/adapters solely to random spot-check already-verified candidates!
         const wasmAlreadyWarm = DetClientAssets.isLoaded("wasm", "mujocoWasm");
-        const missingRefs = cardRefs.filter((r) => {
+        const missingRefs = evalRefs.filter((r) => {
           if (!hasGenomePayload(r.genome) && !getIndividualUuid(r.genome) && r.genome.kind !== "populora") return false;
-          const cachedLocal = getCachedControlEntry(taskId, r.genome, envParams);
+          const cachedLocal = getCachedControlEntry(taskId, r.genome, envParams, evalSeeds);
           if (cachedLocal && (!sceneTask || hasSceneReplayPoses(cachedLocal))) return false;
           const ce = crowdEnabled ? getCrowdTrustEntry(goalSnap.name, goalSnap.generation, r.genome) : null;
           if (ce && ce.trust && ce.trust.status === "verified" && (!sceneTask || hasSceneReplayPoses(ce)) && ce.primary_rollout) {
@@ -8046,6 +8238,8 @@
         if (!missingRefs.length) {
           sortAndFinalize();
           flushCrowdPostsAsync();
+          await crowdPostChain;
+          scheduleSimPhaseWatch();
           return;
         }
 
@@ -8068,20 +8262,32 @@
             }
             if (r.card) r.card.classList.remove("is-awaiting-eval");
           });
+          hadPostFailure = true;
           sortAndFinalize();
           flushCrowdPostsAsync();
+          await crowdPostChain;
+          scheduleSimPhaseWatch();
           return;
         }
 
-        // Prioritize cards currently in or near the viewport first, then immediately evaluate
-        // any remaining cards so sorting and Phase 1 crowd consensus complete promptly.
+        // Prioritize cards currently in or near the viewport (or front of Swipe deck) first, then immediately
+        // evaluate any remaining candidates so sorting and Phase 1 crowd consensus complete promptly.
         const viewH = window.innerHeight || document.documentElement.clientHeight || 900;
+        const swipeFrontSet = (!hasDomCards && Array.isArray(swipeState.queue))
+          ? new Set(swipeState.queue.slice(0, 5))
+          : null;
         const nearViewport = [];
         const offViewport = [];
         for (const r of runnableRefs) {
-          const rect = r.card.getBoundingClientRect();
-          if (rect.bottom >= -180 && rect.top <= viewH + 180) nearViewport.push(r);
-          else offViewport.push(r);
+          if (r.card && r.card.isConnected) {
+            const rect = r.card.getBoundingClientRect();
+            if (rect.bottom >= -180 && rect.top <= viewH + 180) nearViewport.push(r);
+            else offViewport.push(r);
+          } else if (swipeFrontSet && swipeFrontSet.has(r.idx)) {
+            nearViewport.push(r);
+          } else {
+            offViewport.push(r);
+          }
         }
         const orderGroup = (group) => {
           const unverified = [];
@@ -8110,9 +8316,16 @@
           let chunkEntries = [];
           let chunkErr = null;
           try {
-            chunkEntries = await evaluateControlGenomes(taskId, chunk.map((r) => r.genome), null, envParams);
+            chunkEntries = await evaluateControlGenomes(
+              taskId,
+              chunk.map((r) => r.genome),
+              evalSeeds,
+              envParams,
+              { respectSharedSeed: true }
+            );
           } catch (err) {
             chunkErr = err;
+            hadPostFailure = true;
             console.error(`WASM evaluation failed for ${taskId}:`, err);
           }
           if (isStale()) return;
@@ -8121,8 +8334,10 @@
             const crowdEnt = crowdEnabled ? getCrowdTrustEntry(goalSnap.name, goalSnap.generation, r.genome) : null;
             const eff = ent || crowdEnt;
             if (eff) {
-              applySummaryToCardBadge(r.simBadge, eff.summary, taskId, maxSteps, spec, crowdEnt ? crowdEnt.trust : null);
-              renderer.renderCard(r.genome, r.canvas, eff);
+              if (r.simBadge) {
+                applySummaryToCardBadge(r.simBadge, eff.summary, taskId, maxSteps, spec, crowdEnt ? crowdEnt.trust : null);
+              }
+              if (r.canvas) renderer.renderCard(r.genome, r.canvas, eff);
             } else if (chunkErr && r.simBadge) {
               r.simBadge.className = "sim-badge";
               r.simBadge.textContent = "sim failed";
@@ -8130,13 +8345,15 @@
               if (r.card) r.card.classList.remove("is-awaiting-eval");
               return;
             }
-            syncCardLoadingState(r.card, taskId, eff, envParams);
+            if (r.card) syncCardLoadingState(r.card, taskId, eff, envParams);
             if (ent) {
               maybeQueueCrowdPost(r.genome, ent, crowdEnt);
             }
           });
+          refreshMountedSwipeCardsForIndices(chunk.map((r) => r.idx));
           // Flush each chunk's attestations promptly so live peer progress updates in real time!
           flushCrowdPostsAsync();
+          renderRoundStatus();
           refreshControlLineageNodes(goalSnap);
           if (offset + CHUNK < ordered.length) {
             await new Promise((resolve) => setTimeout(resolve, 0));
@@ -8146,6 +8363,8 @@
         if (!isStale()) {
           sortAndFinalize();
           flushCrowdPostsAsync();
+          await crowdPostChain;
+          scheduleSimPhaseWatch();
         }
       }
 
@@ -8421,9 +8640,11 @@
           genomeGridEl.replaceChildren();
           renderLineageTree(goal);
           renderIndividualsPanel(goal);
-          if (isCtrl && spec.crowd_contribute && crowdConfig.enabled && taskId !== "external") {
+          if (isCtrl && taskId !== "external" && ((spec.crowd_contribute && crowdConfig.enabled) || (goal.sim_phase_enabled && goal.phase === "simulating"))) {
             const renderTokenSnap = activeGoalRenderToken;
-            hydrateCrowdControlGoal(goal, [], getTaskRenderer(goal), maxSteps, spec, renderTokenSnap).catch(() => {});
+            hydrateCrowdControlGoal(goal, [], getTaskRenderer(goal), maxSteps, spec, renderTokenSnap).catch((err) => {
+              console.error("Swipe/Focus control goal hydration failed:", err);
+            });
           }
         } else if (rerenderCanvases || (genomeGridEl._detStale && !swipeActiveNow)) {
           genomeGridEl._detStale = false;
@@ -9919,7 +10140,8 @@
           }
           for (const [, waiter] of Array.from(pendingWsGenomeHydrations.entries())) {
             if (waiter.goal === data.goal && waiter.generation === data.generation) {
-              waiter.resolve(true);
+              const ready = !Array.isArray(waiter.indices) || !g || waiter.indices.every((i) => g.genomes[i] && hasGenomePayload(g.genomes[i]));
+              if (ready) waiter.resolve(true);
             }
           }
         } else if (data.type === "lineage_active") {
@@ -9983,6 +10205,8 @@
           const vIid = typeof data.island_id === "number" ? data.island_id : getGoalIslandId(g);
           if (g && getGoalIslandId(g) === vIid) {
             const prevVotes = Array.isArray(g.votes) ? g.votes : null;
+            const prevPhase = g.phase;
+            const prevEvolving = Boolean(g.evolving);
             g.votes = data.votes || [];
             g.total_votes = data.total_votes || 0;
             g.voted_candidates = typeof data.voted_candidates === "number" ? data.voted_candidates : g.total_votes;
@@ -10017,7 +10241,7 @@
             syncGoalDeadline(g);
             syncMyVotesFromGoal(g);
             if (data.goal === activeGoalName) {
-              updateVoteCards();
+              handleActiveGoalPhaseSync(g, prevPhase, prevEvolving);
               const me = (savedUsername || nameInput.value || "").trim();
               const peerEvents = collectPeerVoteEvents(data, prevVotes, me);
               for (const ev of peerEvents) {

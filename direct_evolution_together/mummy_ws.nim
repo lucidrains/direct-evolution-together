@@ -5237,13 +5237,16 @@ proc internal_room_broadcast_handler(request: Request) {.gcsafe.} =
   broadcast_island_payload(room, goal_filter, island_id, $payload_node)
   request.respond_json("""{"ok":true}""")
 
-proc count_unique_peers_locked(sockets: HashSet[WebSocket]): int {.gcsafe.} =
+proc count_unique_peers_locked(sockets: HashSet[WebSocket]; goal_filter: string = ""): int {.gcsafe.} =
   var uniq_cids = init_hash_set[string]()
   var anon_cnt = 0
   {.gcsafe.}:
     for ws in sockets:
       if ws in clients:
-        let c = clients[ws].cid
+        let info = clients[ws]
+        if goal_filter.len > 0 and info.lazy_goals and info.active_goal.len > 0 and info.active_goal != goal_filter:
+          continue
+        let c = info.cid
         if c.len >= 8: uniq_cids.incl(c)
         else: inc anon_cnt
   uniq_cids.len + anon_cnt
@@ -5255,15 +5258,18 @@ proc get_room_peer_count*(room: string): int {.exportpy, gcsafe.} =
       result = count_unique_peers_locked(rooms[room])
 
 proc get_island_peer_count*(room, goal_name: string; island_id: int): int {.exportpy, gcsafe.} =
+  ## Return unique active peers on `(goal_name, island_id)` (ignoring lazy peers viewing other tabs).
   let clean_goal = sanitize_goal_name(goal_name)
   with_state_lock:
     if room in room_evolution and clean_goal in room_evolution[room].goals:
       let g = room_evolution[room].goals[clean_goal]
       if g.is_archipelago():
         if island_id in g.island_members:
-          return count_unique_peers_locked(g.island_members[island_id])
+          return count_unique_peers_locked(g.island_members[island_id], clean_goal)
         return 0
-  get_room_peer_count(room)
+    if room in rooms:
+      return count_unique_peers_locked(rooms[room], clean_goal)
+  0
 
 proc notify_island_sim_progress*(
   room, goal_name: string;
@@ -5353,7 +5359,11 @@ proc internal_room_peers_handler(request: Request) {.gcsafe.} =
   var room: string
   if not require_admin(request) or not require_valid_room(request, room):
     return
-  let cnt = get_room_peer_count(room)
+  let goal_name = sanitize_goal_name(request.query_params["goal"])
+  let island_id = parse_clamped_int(request.query_params["island_id"], 0, 0, max_islands - 1)
+  let cnt =
+    if goal_name.len > 0: get_island_peer_count(room, goal_name, island_id)
+    else: get_room_peer_count(room)
   request.respond_json($(%*{"ok": true, "peers": cnt}))
 
 proc internal_sim_progress_handler(request: Request) {.gcsafe.} =

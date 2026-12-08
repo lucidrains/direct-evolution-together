@@ -2363,7 +2363,7 @@ async function snakeRollout(
 }
 
 async function evaluateSnake(genome, seeds, suppliedBaseModel = null, envParams = null, respectSharedSeed = true) {
-  ensureSnakeRenderer();
+  await ensureSnakeRenderer();
   const spec = taskSpecs.snake || { max_steps: 40, eval_seeds: [0, 1, 2, 3] };
   const baseSeeds = Array.isArray(seeds) && seeds.length ? seeds : (spec.eval_seeds || [0, 1, 2, 3]);
   const effSeeds = self.DetSnakeRenderer && self.DetSnakeRenderer.snakeEvalSeedsForGenome
