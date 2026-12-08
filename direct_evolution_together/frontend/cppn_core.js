@@ -255,10 +255,14 @@ uniform vec4 u_b[10];
 uniform int u_act[36];
 out vec4 fragColor;
 
+float safeTanh(float z) {
+  return tanh(clamp(z, -15.0, 15.0));
+}
+
 float applyAct(float z, int code) {
-  if (code == 0) return tanh(z);
-  if (code == 1) return sin(z * 1.5);
-  if (code == 2) return exp(-(z * z));
+  if (code == 0) return safeTanh(z);
+  if (code == 1) return sin(mod(z * 1.5, 6.28318530718));
+  if (code == 2) return exp(-min(z * z, 80.0));
   if (code == 3) return abs(z) - 0.5;
   return z > 0.0 ? z : 0.1 * z;
 }
@@ -324,9 +328,9 @@ void main() {
   h3c.z = applyAct(dot(u_w2[30], h2a) + dot(u_w2[31], h2b) + dot(u_w2[32], h2c) + u_b[8].z, u_act[34]);
   h3c.w = applyAct(dot(u_w2[33], h2a) + dot(u_w2[34], h2b) + dot(u_w2[35], h2c) + u_b[8].w, u_act[35]);
 
-  float rOut = 0.5 + 0.5 * tanh(dot(u_w3[0], h3a) + dot(u_w3[1], h3b) + dot(u_w3[2], h3c) + u_b[9].x);
-  float gOut = 0.5 + 0.5 * tanh(dot(u_w3[3], h3a) + dot(u_w3[4], h3b) + dot(u_w3[5], h3c) + u_b[9].y);
-  float bOut = 0.5 + 0.5 * tanh(dot(u_w3[6], h3a) + dot(u_w3[7], h3b) + dot(u_w3[8], h3c) + u_b[9].z);
+  float rOut = clamp(0.5 + 0.5 * safeTanh(dot(u_w3[0], h3a) + dot(u_w3[1], h3b) + dot(u_w3[2], h3c) + u_b[9].x), 0.0, 1.0);
+  float gOut = clamp(0.5 + 0.5 * safeTanh(dot(u_w3[3], h3a) + dot(u_w3[4], h3b) + dot(u_w3[5], h3c) + u_b[9].y), 0.0, 1.0);
+  float bOut = clamp(0.5 + 0.5 * safeTanh(dot(u_w3[6], h3a) + dot(u_w3[7], h3b) + dot(u_w3[8], h3c) + u_b[9].z), 0.0, 1.0);
   fragColor = vec4(rOut, gOut, bOut, 1.0);
 }`;
 
@@ -419,7 +423,7 @@ void main() {
     if (!genome || !targetCanvas || !Array.isArray(genome.weights) || genome.weights.length < 372) {
       return false;
     }
-    const dim = Math.max(1, Math.trunc(size || targetCanvas.width || 64));
+    const dim = Math.min(1024, Math.max(1, Math.trunc(size || targetCanvas.width || 64)));
     const st = ensureGlCppn(dim);
     if (!st) return false;
     const { gl, canvas: glCanvas } = st;
@@ -436,6 +440,7 @@ void main() {
 
     gl.useProgram(st.prog);
     gl.bindVertexArray(st.vao);
+    gl.disable(gl.SCISSOR_TEST);
     gl.viewport(0, 0, dim, dim);
     gl.uniform1f(st.uSize, dim);
     gl.uniform4fv(st.uW0, _uW0);

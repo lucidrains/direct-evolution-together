@@ -8737,14 +8737,24 @@
       let lastLineageEdges = [];
       let lastLineageNodeEls = new Map();
 
-      function computeActiveLineageIds(nodes, currentGen) {
+      function computeActiveLineageIds(nodes, currentGen, liveGenomes = null) {
         const byId = new Map(nodes.map((n) => [n.id, n]));
         const keep = new Set();
         const queue = [];
-        for (const n of nodes) {
-          if (n.gen === currentGen) {
-            keep.add(n.id);
-            queue.push(n.id);
+        if (Array.isArray(liveGenomes) && liveGenomes.length > 0) {
+          for (const g of liveGenomes) {
+            if (g && typeof g.id === "number" && byId.has(g.id) && !keep.has(g.id)) {
+              keep.add(g.id);
+              queue.push(g.id);
+            }
+          }
+        }
+        if (queue.length === 0) {
+          for (const n of nodes) {
+            if (n.gen === currentGen) {
+              keep.add(n.id);
+              queue.push(n.id);
+            }
           }
         }
         for (let q = 0; q < queue.length; q++) {
@@ -9037,7 +9047,7 @@
         }
 
         const useActiveOnly = lineageFilter === "active" && goal.generation > 0;
-        const activeIds = useActiveOnly ? computeActiveLineageIds(allNodes, goal.generation) : null;
+        const activeIds = useActiveOnly ? computeActiveLineageIds(allNodes, goal.generation, goal.genomes) : null;
         const visibleNodes = activeIds ? allNodes.filter((n) => activeIds.has(n.id)) : allNodes;
 
         const byGen = new Map();
@@ -9104,8 +9114,9 @@
                 nodeTooltipExtra = ` · ${cachedEnt.summary.primary_display}`;
               }
             }
+            const isLiveNode = liveIdToIdx.size > 0 ? liveIdToIdx.has(node.id) : (gen === goal.generation);
             const el = document.createElement("div");
-            el.className = "lineage-node" + (gen === goal.generation ? " is-live" : "");
+            el.className = "lineage-node" + (isLiveNode ? " is-live" : "");
             if (nodeUuid) el.dataset.uuid = nodeUuid;
             el.dataset.opTitle = opMeta.title;
             el.title = `#${node.id}${nodeUuid ? ` · #${nodeUuid}` : ""} · Gen ${node.gen} · ${opMeta.title}${
@@ -9137,6 +9148,14 @@
               const lctx = cvs.getContext("2d");
               lctx.fillStyle = "#141418";
               lctx.fillRect(0, 0, cvs.width, cvs.height);
+              if (nodeUuid && !node._hydrateAttempted) {
+                node._hydrateAttempted = true;
+                ensureGenomeObjectHydrated(node, goal).then((hyd) => {
+                  if (hyd && hasGenomePayload(hyd) && cvs.isConnected) {
+                    lineageRenderer.renderLineageNode(hyd, cvs);
+                  }
+                }).catch(() => {});
+              }
             }
             el.appendChild(cvs);
 
@@ -12816,8 +12835,20 @@
             fsCanvasEl.style.aspectRatio = "1 / 1";
             if (taskId === "external") {
               TaskRenderers.external.renderCard(node, fsCanvasEl, null);
-            } else {
+            } else if (hasGenomePayload(node)) {
               renderCppnToCanvas(node, fsCanvasEl, FULLSCREEN_CANVAS_SIZE);
+            } else {
+              const fctx = fsCanvasEl.getContext("2d");
+              fctx.fillStyle = "#09090b";
+              fctx.fillRect(0, 0, fsCanvasEl.width, fsCanvasEl.height);
+              if (nodeUuid && !node._hydrateAttempted) {
+                node._hydrateAttempted = true;
+                ensureGenomeObjectHydrated(node, nodeGoal).then((hyd) => {
+                  if (hyd && hasGenomePayload(hyd) && fullscreenNode && fullscreenNode.node === node) {
+                    renderFullscreen();
+                  }
+                }).catch(() => {});
+              }
             }
           }
           renderFullscreenVotes();

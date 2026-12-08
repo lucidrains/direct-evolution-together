@@ -1270,7 +1270,10 @@ proc extract_lineage_nodes(genomes_json: string; gen: int): JsonNode {.gcsafe.} 
   extract_lineage_nodes_from_stubs(indexed.stubs_arr, gen)
 
 proc compute_lean_lineage(lineage_json, genomes_json: string; gen: int): tuple[lean_json: string, total: int] {.gcsafe.} =
-  ## Precompute active-ancestry JSON (omitting live generation weights) once per generation change.
+  ## Precompute active-ancestry JSON once per generation change.
+  ## Only strips weights/biases/activations/adapters from nodes whose ID is actually
+  ## in the live `genomes_json` array (so forked/migrated non-live nodes that share
+  ## the same `gen` number — e.g. archipelago partition ancestors — keep their weights).
   let parsed =
     if lineage_json.len > 0: parse_json(lineage_json)
     else: extract_lineage_nodes(genomes_json, gen)
@@ -1278,18 +1281,36 @@ proc compute_lean_lineage(lineage_json, genomes_json: string; gen: int): tuple[l
     return ("[]", 0)
   result.total = parsed.len
 
+  var live_ids = init_hash_set[int]()
+  if genomes_json.len > 0:
+    try:
+      let g_parsed = parse_json(genomes_json)
+      if g_parsed.kind == JArray:
+        for item in g_parsed:
+          let gid = item.get_or_default("id").get_int(0)
+          if gid > 0:
+            live_ids.incl(gid)
+    except CatchableError:
+      discard
+
   var by_id = init_table[int, JsonNode]()
   for node in parsed:
     by_id[node.get_or_default("id").get_int(0)] = node
 
   var keep = init_hash_set[int]()
   var queue: seq[int] = @[]
-  for node in parsed:
-    if node.get_or_default("gen").get_int(-1) == gen:
-      let gid = node.get_or_default("id").get_int(0)
-      if gid notin keep:
+  if live_ids.len > 0:
+    for gid in live_ids:
+      if gid in by_id and gid notin keep:
         keep.incl(gid)
         queue.add(gid)
+  if queue.len == 0:
+    for node in parsed:
+      if node.get_or_default("gen").get_int(-1) == gen:
+        let gid = node.get_or_default("id").get_int(0)
+        if gid notin keep:
+          keep.incl(gid)
+          queue.add(gid)
 
   var q_idx = 0
   while q_idx < queue.len:
@@ -1307,7 +1328,7 @@ proc compute_lean_lineage(lineage_json, genomes_json: string; gen: int): tuple[l
     let gid = node.get_or_default("id").get_int(0)
     if gid notin keep:
       continue
-    if node.get_or_default("gen").get_int(-1) == gen:
+    if gid in live_ids:
       var lean = copy(node)
       if "weights" in lean: lean.delete("weights")
       if "biases" in lean: lean.delete("biases")

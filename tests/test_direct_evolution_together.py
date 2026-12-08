@@ -6602,6 +6602,120 @@ def test_asgi_adapter_normalizes_cookies_lifespan_and_h11_compatibility():
     asyncio.run(_run())
 
 
+def test_archipelago_same_gen_lineage_weights_and_cppn_webgl_guards(tmp_path):
+    """Regression test for unrendered Butterfly individuals (e.g. d418a2ce after archipelago split):
+    1. Nim compute_lean_lineage must seed active ancestry from live genome IDs and only strip weights
+       from nodes present in live genomes — never from non-live same-gen nodes/ancestors.
+    2. lineage_all must retain full weights for sibling-island same-gen nodes such as d418a2ce.
+    3. Frontend cppn_core.js must clamp tanh/exp inputs in WebGL2 GLSL to avoid GPU NaN pixels on
+       high-generation evolved CPPNs (|z| > 44.36), and app.js computeActiveLineageIds + hydration
+       fallbacks must handle non-live same-gen nodes cleanly.
+    """
+    from pathlib import Path
+    import re
+    import subprocess
+    from direct_evolution_together.cppn import create_random_population
+
+    pkg_dir = Path(__file__).resolve().parent.parent / "direct_evolution_together"
+    base_pop = create_random_population(5)
+
+    def _mk(slot: int, gid: int, uuid_str: str, gen: int, parents: list[int], op: str = "elite") -> dict:
+        g = dict(base_pop[slot])
+        g["id"] = gid
+        g["uuid"] = uuid_str
+        g["gen"] = gen
+        g["parents"] = parents
+        g["op"] = op
+        return g
+
+    anc_428 = _mk(0, 12901, "aa001290", 428, [], "elite")
+    d418_sib = _mk(1, 12931, "d418a2ce", 429, [12901], "elite")       # Non-live sibling-island node at gen=429
+    same_gen_anc = _mk(2, 12999, "bb001299", 429, [12901], "mutate")  # Non-live same-gen ancestor of a live node
+    live_a = _mk(3, 12932, "50f6a769", 429, [12901], "elite")
+    live_b = _mk(4, 13322, "c3dfde90", 429, [12999], "mutate")
+
+    state_doc = {
+        "goals": [
+            {
+                "name": "Butterfly",
+                "task": "image",
+                "generation": 429,
+                "phase": "voting",
+                "genomes": [live_a, live_b],
+                "lineage": [anc_428, d418_sib, same_gen_anc, live_a, live_b],
+                "params": {"population_size": 2},
+            }
+        ]
+    }
+
+    with _ws_server(seed=False, pop_size=2) as port:
+        mummy_ws.restore_room_state("p-archlin", json.dumps(state_doc))
+        with connect(f"ws://127.0.0.1:{port}/ws/chat/p-archlin/?username=lincheck") as ws:
+            evo = _recv_until(ws, "evolution_state")
+            goal = next(g for g in evo["goals"] if g["name"] == "Butterfly")
+            lean_by_id = {n["id"]: n for n in goal["lineage"]}
+
+            # Active lean lineage seeds from live IDs: keeps live + their ancestors, excludes sibling d418a2ce
+            assert set(lean_by_id) == {12932, 13322, 12999, 12901}
+            assert 12931 not in lean_by_id
+            # Live nodes strip weights (restored client-side via mergeLiveLineage from goal.genomes)
+            assert "weights" not in lean_by_id[12932]
+            assert "weights" not in lean_by_id[13322]
+            # Non-live same-gen ancestor AND older ancestor MUST preserve full CPPN weights
+            assert isinstance(lean_by_id[12999].get("weights"), list) and len(lean_by_id[12999]["weights"]) == 372
+            assert isinstance(lean_by_id[12901].get("weights"), list) and len(lean_by_id[12901]["weights"]) == 372
+
+            # Full lineage view (`lineage_all`) retains d418a2ce with complete weights
+            ws.send(json.dumps({"type": "lineage_all", "goal": "Butterfly"}))
+            full_msg = _recv_until(ws, "lineage_all")
+            full_by_uuid = {n.get("uuid"): n for n in full_msg["lineage"]}
+            assert "d418a2ce" in full_by_uuid
+            assert isinstance(full_by_uuid["d418a2ce"].get("weights"), list)
+            assert len(full_by_uuid["d418a2ce"]["weights"]) == 372
+
+    # Verify WebGL2 shader safety guards in frontend/cppn_core.js
+    cppn_js = (pkg_dir / "frontend" / "cppn_core.js").read_text(encoding="utf-8")
+    assert "float safeTanh(float z)" in cppn_js
+    assert "tanh(clamp(z, -15.0, 15.0))" in cppn_js
+    assert "exp(-min(z * z, 80.0))" in cppn_js
+    assert "gl.disable(gl.SCISSOR_TEST)" in cppn_js
+
+    # Verify frontend/app.js active-lineage seeding and missing-weight hydration fallbacks
+    app_js = (pkg_dir / "frontend" / "app.js").read_text(encoding="utf-8")
+    assert "function computeActiveLineageIds(nodes, currentGen, liveGenomes = null)" in app_js
+    assert "const isLiveNode = liveIdToIdx.size > 0 ? liveIdToIdx.has(node.id)" in app_js
+    assert "ensureGenomeObjectHydrated(node, goal)" in app_js
+    assert "ensureGenomeObjectHydrated(node, nodeGoal)" in app_js
+
+    m = re.search(
+        r"function computeActiveLineageIds\(nodes, currentGen, liveGenomes = null\) \{[\s\S]*?\n      \}",
+        app_js,
+    )
+    assert m is not None
+    harness = tmp_path / "lineage_active_harness.mjs"
+    harness.write_text(
+        f"""
+import assert from "node:assert";
+{m.group(0)}
+const nodes = [
+  {{ id: 12901, gen: 428, parents: [] }},
+  {{ id: 12931, gen: 429, parents: [12901] }}, // d418a2ce sibling-island non-live
+  {{ id: 12999, gen: 429, parents: [12901] }}, // same-gen non-live parent
+  {{ id: 12932, gen: 429, parents: [12901] }}, // live
+  {{ id: 13322, gen: 429, parents: [12999] }}, // live
+];
+const active = Array.from(computeActiveLineageIds(nodes, 429, [{{ id: 12932 }}, {{ id: 13322 }}])).sort((a, b) => a - b);
+assert.deepStrictEqual(active, [12901, 12932, 12999, 13322]);
+const fallback = Array.from(computeActiveLineageIds(nodes, 429, null)).sort((a, b) => a - b);
+assert.deepStrictEqual(fallback, [12901, 12931, 12932, 12999, 13322]);
+console.log("OK");
+""",
+        encoding="utf-8",
+    )
+    assert subprocess.check_output(["node", str(harness)], text=True).strip() == "OK"
+
+
+
 
 
 
