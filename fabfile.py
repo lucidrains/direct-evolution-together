@@ -746,6 +746,10 @@ def _step_health(cfg: DeployConfig) -> str:
               sleep 0.5
             done
         """).strip())
+    blocks.append(dedent(f"""
+        echo "==> health: verifying rendered index route"
+        curl -fsS --connect-timeout 3 --max-time 15 -o /dev/null -w "index: HTTP %{{http_code}} (%{{size_download}} bytes)\\n" {q(f"http://127.0.0.1:{cfg.http_port}/")}
+    """).strip())
     return "\n".join(blocks)
 
 

@@ -6533,5 +6533,75 @@ console.log(JSON.stringify({{ queue: q, code: c1 }}));
     assert out["queue"][-1] == 0 and out["code"].endswith("-20")
 
 
+@pytest.mark.django_db
+def test_asgi_adapter_normalizes_cookies_lifespan_and_h11_compatibility():
+    """Verify asgi.application supports ASGI lifespan, strips Set-Cookie leading whitespace for strict h11,
+    preserves X-Forwarded-Prefix, and closes Django WSGI responses cleanly."""
+    import asyncio
+    import h11
+    from direct_evolution_together.asgi import application
+
+    async def _run():
+        # 1. Verify clean ASGI lifespan startup/shutdown
+        lifespan_msgs = iter([{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}])
+        lifespan_sent: list[dict] = []
+
+        async def ls_recv():
+            return next(lifespan_msgs)
+
+        async def ls_send(ev):
+            lifespan_sent.append(ev)
+
+        await application({"type": "lifespan"}, ls_recv, ls_send)
+        assert [m["type"] for m in lifespan_sent] == [
+            "lifespan.startup.complete",
+            "lifespan.shutdown.complete",
+        ]
+
+        # 2. Verify GET / with cookies passes strict h11.Response header validation & X-Forwarded-Prefix
+        sent: list[dict] = []
+        req_sent = False
+
+        async def http_recv():
+            nonlocal req_sent
+            if not req_sent:
+                req_sent = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            return {"type": "http.disconnect"}
+
+        async def http_send(ev):
+            sent.append(ev)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "https",
+            "path": "/",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"127.0.0.1"),
+                (b"x-forwarded-prefix", b"/direct-evolution-together"),
+            ],
+            "client": ("127.0.0.1", 54321),
+            "server": ("127.0.0.1", 8000),
+        }
+        await application(scope, http_recv, http_send)
+        start = next(m for m in sent if m["type"] == "http.response.start")
+        assert start["status"] == 200
+        # Strict h11 validation (this previously crashed with LocalProtocolError on leading space in Set-Cookie!)
+        h11_resp = h11.Response(status_code=start["status"], headers=start["headers"])
+        set_cookies = [v for k, v in h11_resp.headers if k == b"set-cookie"]
+        assert len(set_cookies) >= 1
+        assert all(not v.startswith(b" ") for v in set_cookies)
+        body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+        assert b"/direct-evolution-together/assets/app.js" in body
+
+    asyncio.run(_run())
+
+
+
 
 

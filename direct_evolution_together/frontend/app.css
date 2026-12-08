@@ -3920,7 +3920,9 @@
       body.is-focus-mode .private-footnote {
         display: none !important;
       }
-      body.is-focus-mode main {
+      body.is-focus-mode main,
+      body.is-focus-mode:not(.left-rail-collapsed) main,
+      body.is-focus-mode.left-rail-collapsed main {
         margin: 0 !important;
         padding: 0 !important;
         max-width: none !important;
@@ -3928,10 +3930,13 @@
         height: 100dvh;
         display: flex !important;
         flex-direction: column;
+        align-items: stretch !important;
+        justify-content: center;
       }
       body.is-focus-mode #evo-panel {
         display: flex !important;
         flex: 1 1 auto;
+        width: 100%;
         height: 100%;
         border: none !important;
         border-radius: 0 !important;
@@ -3941,12 +3946,14 @@
       body.is-focus-mode .evo-body,
       body.is-focus-mode .evo-workspace {
         flex: 1 1 auto;
+        width: 100%;
         height: 100%;
         padding: 0 !important;
         margin: 0 !important;
         gap: 0 !important;
         display: flex;
         flex-direction: column;
+        align-items: stretch;
         min-height: 0;
       }
       body.is-focus-mode #genome-grid.is-brood-grid {
@@ -3965,12 +3972,23 @@
         border: none !important;
         border-radius: 0 !important;
         padding: calc(0.45rem + env(safe-area-inset-top, 0px)) 0.75rem calc(0.75rem + env(safe-area-inset-bottom, 0px)) !important;
+        align-items: center !important;
         justify-content: space-between;
         gap: 0.5rem !important;
         background:
           radial-gradient(ellipse 75% 42% at 50% 0%, rgba(56, 189, 248, 0.055), transparent 72%),
           var(--bg) !important;
         overflow: hidden;
+      }
+      @media (min-width: 768px) {
+        body.is-focus-mode .swipe-stage {
+          justify-content: center;
+          gap: 0.9rem !important;
+          padding: 1.5rem 1.5rem !important;
+        }
+        body.is-focus-mode .swipe-deck-wrap {
+          margin: 0.25rem 0 !important;
+        }
       }
       body.is-focus-mode .focus-mode-bar {
         display: flex;
