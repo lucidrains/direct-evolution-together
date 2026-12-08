@@ -7,6 +7,7 @@ from typing import Any, Mapping, Protocol, Sequence
 
 import numpy as np
 
+from direct_evolution_together._utils import default, exists, parse_bool
 from direct_evolution_together.cppn import CPPN
 
 from .scene_assets import get_scene_manifest
@@ -14,13 +15,6 @@ from .substrate import get_substrate
 
 
 # helpers
-
-def exists(val: Any) -> bool:
-    return val is not None
-
-
-def default(val: Any, d: Any) -> Any:
-    return val if exists(val) else d
 
 
 def _norm_param_key(key: Any) -> str:
@@ -75,9 +69,7 @@ def _coerce_hyperparam_value(hspec: Mapping[str, Any], raw_val: Any) -> Any:
             ival = min(int(hspec["max"]), ival)
         return ival
     if htype == "bool":
-        if isinstance(raw_val, bool):
-            return raw_val
-        return str(raw_val).strip().lower() in ("1", "true", "yes", "on")
+        return parse_bool(raw_val, bool(hspec.get("default", False)))
     return raw_val
 
 
@@ -94,6 +86,7 @@ class TaskSpec:
     default_min_votes: int
     client_sim: bool
     supports_video: bool
+    default_max_votes: int | None = None
     min_pop_size: int = 3
     genome_kind: str = "cppn"  # "cppn" | "populora"
     lobby_order: int = 99
@@ -191,6 +184,7 @@ class TaskSpec:
             "default_pop_size": self.default_pop_size,
             "max_pop_size": self.max_pop_size,
             "default_min_votes": self.default_min_votes,
+            "default_max_votes": int(self.default_max_votes) if self.default_max_votes is not None else 0,
             "default_elite_frac": self.default_elite_frac,
             "default_brood_size": int(self.default_brood_size),
             "crowd_shard_threshold": int(self.crowd_shard_threshold),
@@ -208,6 +202,7 @@ class TaskSpec:
             "default_pop_size": self.default_pop_size,
             "max_pop_size": self.max_pop_size,
             "default_min_votes": self.default_min_votes,
+            "default_max_votes": self.default_max_votes,
             "default_elite_frac": self.default_elite_frac,
             "default_brood_size": int(self.default_brood_size),
             "crowd_shard_threshold": int(self.crowd_shard_threshold),

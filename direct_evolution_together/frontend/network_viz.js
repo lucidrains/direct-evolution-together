@@ -20,23 +20,17 @@
     decodeHyperNeatWeights,
   } = core;
 
-  function readSpecField(taskSpec, camel, snake) {
-    if (!taskSpec) return undefined;
-    return taskSpec[camel] !== undefined ? taskSpec[camel] : taskSpec[snake];
-  }
-
   function isControlTaskSpec(taskSpec) {
     if (!taskSpec) return false;
-    if (taskSpec.kind) return taskSpec.kind === "control";
-    return Boolean(readSpecField(taskSpec, "is_control", "is_control"));
+    return taskSpec.kind ? taskSpec.kind === "control" : Boolean(taskSpec.is_control);
   }
 
   function readSpecDims(taskSpec) {
-    const explicit = readSpecField(taskSpec, "substrateDims", "substrate_dims");
+    const explicit = taskSpec?.substrateDims ?? taskSpec?.substrate_dims;
     if (Array.isArray(explicit) && explicit.length >= 2) return explicit;
-    const obsDim = Number(readSpecField(taskSpec, "obs_dim", "obs_dim") || 0);
-    const actDim = Number(readSpecField(taskSpec, "action_dim", "action_dim") || 0);
-    const hidden = readSpecField(taskSpec, "hidden_dims", "hidden_dims");
+    const obsDim = Number(taskSpec?.obs_dim || 0);
+    const actDim = Number(taskSpec?.action_dim || 0);
+    const hidden = taskSpec?.hidden_dims;
     if (obsDim > 0 && actDim > 0) {
       return [obsDim, ...(Array.isArray(hidden) ? hidden : []), actDim];
     }
@@ -80,9 +74,9 @@
 
   function buildSubstrateGraph(genome, taskSpec) {
     const dims = readSpecDims(taskSpec) || [4, 8, 1];
-    const layerCoords = readSpecField(taskSpec, "layer_coords", "layer_coords") || null;
-    const obsLabels = readSpecField(taskSpec, "obs_labels", "obs_labels") || [];
-    const actionLabels = readSpecField(taskSpec, "action_labels", "action_labels") || [];
+    const layerCoords = taskSpec?.layer_coords || null;
+    const obsLabels = taskSpec?.obs_labels || [];
+    const actionLabels = taskSpec?.action_labels || [];
 
     const decoded = decodeHyperNeatWeights(genome, dims, layerCoords);
     const numLayers = decoded.dims.length;
@@ -315,8 +309,8 @@
       : Array.isArray(neatGenome?.connections)
         ? neatGenome.connections
         : [];
-    const obsLabels = readSpecField(taskSpec, "obs_labels", "obs_labels") || [];
-    const actionLabels = readSpecField(taskSpec, "action_labels", "action_labels") || [];
+    const obsLabels = taskSpec?.obs_labels || [];
+    const actionLabels = taskSpec?.action_labels || [];
 
     const nodes = [];
     const nodeMap = new Map();
@@ -621,13 +615,11 @@
     const r = Math.max(1, Number(genome.low_rank || policySpec.low_rank || 8));
     const adapters = (genome.adapters && typeof genome.adapters === "object") ? genome.adapters : {};
     const hasAdapters = Object.keys(adapters).length > 0;
-    const actLabelsRaw = readSpecField(taskSpec, "action_labels", "action_labels");
-    const obsLabelsRaw = readSpecField(taskSpec, "obs_labels", "obs_labels");
-    const actLabels = Array.isArray(actLabelsRaw) ? actLabelsRaw : [];
-    const obsLabels = Array.isArray(obsLabelsRaw) ? obsLabelsRaw : [];
-    const obsDim = Number(readSpecField(taskSpec, "obs_dim", "obs_dim") || policySpec.obs_dim || 0);
+    const actLabels = Array.isArray(taskSpec?.action_labels) ? taskSpec.action_labels : [];
+    const obsLabels = Array.isArray(taskSpec?.obs_labels) ? taskSpec.obs_labels : [];
+    const obsDim = Number(taskSpec?.obs_dim || policySpec.obs_dim || 0);
     const actDim = Number(
-      readSpecField(taskSpec, "action_dim", "action_dim") ||
+      taskSpec?.action_dim ||
       policySpec.action_dim ||
       adapters.net_decoder_2?.out_dim ||
       adapters.head?.out_dim ||
@@ -639,15 +631,17 @@
     const isWeightOnlyMlp = archLower === "weight_only_mlp" || (!adapters.net_encoder_0 && Boolean(adapters.l0));
     const isMlpArch = isWeightOnlyMlp || archLower === "mlp" ||
       (!adapters.net_encoder_0 && Boolean(adapters.encoder_0 || adapters.head));
+    const hiddenAct = isWeightOnlyMlp ? "relu" : "tanh";
+    const outAct = String(policySpec.action_dist || "").toLowerCase() === "categorical" ? "linear" : "tanh";
     // Sampled slice matching createPopuLoraRunner stepActivations
     const nSample = obsDim > 0 ? Math.min(16, obsDim) : 16;
     const nAct = Math.max(1, actDim);
     const stageSpecs = isMlpArch
       ? [
           { title: `Obs [0..${nSample - 1}]`, count: nSample, kind: "input", act: "linear", prefix: "obs", labels: obsLabels },
-          { title: `Enc 1 (r=${r})`, count: 16, kind: "hidden", act: "tanh", prefix: "e1_" },
-          { title: `Enc 2 (r=${r})`, count: 16, kind: "hidden", act: "tanh", prefix: "e2_" },
-          { title: `Actions (${nAct})`, count: nAct, kind: "output", act: "tanh", prefix: "act", labels: actLabels },
+          { title: `Enc 1 (r=${r})`, count: 16, kind: "hidden", act: hiddenAct, prefix: "e1_" },
+          { title: `Enc 2 (r=${r})`, count: 16, kind: "hidden", act: hiddenAct, prefix: "e2_" },
+          { title: `Actions (${nAct})`, count: nAct, kind: "output", act: outAct, prefix: "act", labels: actLabels },
         ]
       : [
           { title: `Obs [0..${nSample - 1}]`, count: nSample, kind: "input", act: "linear", prefix: "obs", labels: obsLabels },

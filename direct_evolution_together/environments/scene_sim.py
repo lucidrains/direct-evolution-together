@@ -8,7 +8,6 @@ population, simulate & rank it locally with native ``mujoco``, and submit attest
 
 from __future__ import annotations
 
-import base64
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import math
@@ -18,57 +17,26 @@ from typing import Any, Mapping, Sequence
 import mujoco
 import numpy as np
 
-from direct_evolution_together.populora_engine import (
-    get_or_create_base_model,
-    populora_genome_hash,
-)
+from direct_evolution_together._utils import default, exists, signed
+from direct_evolution_together.populora_engine import populora_genome_hash
 
 from .lunarlander import _summarize_lunarlander_rollouts, lunarlander_rollout
+from .policy_np import (
+    CompiledPopuloraPolicy as _CompiledPopuloraPolicy,
+    parse_base_model_tensors as _parse_base_model_tensors,
+)
 from .registry import get_task_spec
 from .rng import mulberry32
 from .scene_assets import ASSETS_DIR, get_scene_manifest, unpack_vfs_entries
+from .snake import (
+    _summarize_snake_rollouts,
+    snake_effective_seeds_for_genome,
+    snake_rollout,
+)
 
-
-# helpers
-
-def exists(val: Any) -> bool:
-    return val is not None
-
-
-def default(val: Any, d: Any) -> Any:
-    return val if exists(val) else d
-
-
-def _sigmoid(x: np.ndarray) -> np.ndarray:
-    return 1.0 / (1.0 + np.exp(-np.clip(x, -40.0, 40.0)))
-
-
-def _linear(layer: tuple[np.ndarray, np.ndarray | None], x: np.ndarray) -> np.ndarray:
-    w, b = layer
-    return w @ x + b if exists(b) else w @ x
-
-
-def _linear_tanh(layer: tuple[np.ndarray, np.ndarray | None], x: np.ndarray) -> np.ndarray:
-    return np.tanh(_linear(layer, x))
-
-
-def _signed(val: float, fmt: str = ".0f") -> str:
-    clean = 0.0 if val == 0 else val
-    return f"{clean:+{fmt}}"
 
 _SCENE_LOCK = threading.Lock()
 _SCENE_MODEL_CACHE: dict[str, mujoco.MjModel] = {}
-_DECODED_BASE_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
-
-
-def _decode_f16_np(b64_str: str) -> np.ndarray:
-    raw = base64.b64decode(b64_str)
-    return np.frombuffer(raw, dtype="<f2").astype(np.float32)
-
-
-def _decode_f32_np(b64_str: str) -> np.ndarray:
-    raw = base64.b64decode(b64_str)
-    return np.frombuffer(raw, dtype="<f4").astype(np.float32).copy()
 
 
 def _load_scene_model(scene_id: str) -> mujoco.MjModel:
@@ -87,127 +55,6 @@ def _load_scene_model(scene_id: str) -> mujoco.MjModel:
             proto = mujoco.MjModel.from_xml_string(entry_xml, assets=assets)
             _SCENE_MODEL_CACHE[clean] = proto
     return copy.copy(proto)
-
-
-def _parse_base_model_tensors(
-    task_id: str,
-    genome: Mapping[str, Any],
-    supplied_payload: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    req_hash = str(
-        (supplied_payload.get("base_hash") if supplied_payload else None)
-        or genome.get("base_hash")
-        or ""
-    )
-    if req_hash:
-        with _SCENE_LOCK:
-            cached_bm = _DECODED_BASE_CACHE.get((task_id, req_hash))
-        if cached_bm is not None:
-            return cached_bm
-
-    if supplied_payload and isinstance(supplied_payload.get("tensors"), Mapping):
-        raw: Mapping[str, Any] = supplied_payload
-    else:
-        spec = get_task_spec(task_id)
-        if not spec.policy_spec:
-            raise ValueError(f"Task '{task_id}' has no PopuLoRA policy_spec.")
-        _, _, raw = get_or_create_base_model(
-            spec.policy_spec,
-            base_seed=int(genome.get("base_seed", 1) or 1),
-            base_hash=str(genome.get("base_hash") or "") or None,
-        )
-    tensors_raw = raw.get("tensors") or {}
-    decoded: dict[str, np.ndarray] = {}
-    if isinstance(tensors_raw, Mapping):
-        for tname, entry in tensors_raw.items():
-            if isinstance(entry, Mapping):
-                b64 = str(entry.get("b64") or "")
-                decoded[str(tname)] = (
-                    _decode_f32_np(b64) if entry.get("dtype") == "f32" else _decode_f16_np(b64)
-                )
-    out_bm = {
-        "arch": str(raw.get("arch") or "gru_mlp"),
-        "obs_dim": int(raw["obs_dim"]),
-        "action_dim": int(raw["action_dim"]),
-        "hidden_dim": int(raw.get("hidden_dim") or 128),
-        "head_dim": int(raw.get("head_dim") or 128),
-        "low_rank": int(raw.get("low_rank") or 8),
-        "tensors": decoded,
-    }
-    resolved_h = str(raw.get("base_hash") or req_hash)
-    if resolved_h:
-        with _SCENE_LOCK:
-            if len(_DECODED_BASE_CACHE) > 32:
-                _DECODED_BASE_CACHE.clear()
-            _DECODED_BASE_CACHE[(task_id, resolved_h)] = out_bm
-    return out_bm
-
-
-class _CompiledPopuloraPolicy:
-    """Fast NumPy recurrent/feedforward PopuLoRA policy runner matching ``sim_worker.js``."""
-
-    def __init__(self, base_model: Mapping[str, Any], genome: Mapping[str, Any]) -> None:
-        self.arch = str(base_model["arch"])
-        obs_dim = int(base_model["obs_dim"])
-        act_dim = int(base_model["action_dim"])
-        hidden_dim = int(base_model["hidden_dim"])
-        head_dim = int(base_model["head_dim"])
-        r = int(genome.get("low_rank") or base_model.get("low_rank") or 8)
-        tensors: Mapping[str, np.ndarray] = base_model["tensors"]
-        adapters = genome.get("adapters") if isinstance(genome.get("adapters"), Mapping) else {}
-
-        def _merge(path: str, out_d: int, in_d: int, has_bias: bool = True) -> tuple[np.ndarray, np.ndarray | None]:
-            bw = tensors.get(f"{path}.weight")
-            w = bw.reshape(out_d, in_d).copy() if exists(bw) else np.zeros((out_d, in_d), dtype=np.float32)
-            bb = tensors.get(f"{path}.bias") if has_bias else None
-            b = bb.reshape(out_d).copy() if exists(bb) else None
-            ad = adapters.get(path.replace(".", "_")) if isinstance(adapters, Mapping) else None
-            if isinstance(ad, Mapping) and ad.get("down") and ad.get("up"):
-                down = _decode_f16_np(str(ad["down"])).reshape(in_d, r)
-                up = _decode_f16_np(str(ad["up"])).reshape(out_d, r)
-                w += up @ down.T
-            return w, b
-
-        self.hidden_dim = hidden_dim
-        if self.arch == "mlp":
-            self.enc0 = _merge("encoder.0", hidden_dim, obs_dim, True)
-            self.enc2 = _merge("encoder.2", head_dim, hidden_dim, True)
-            self.head = _merge("head", act_dim, head_dim, True)
-            self.init_mem = np.zeros(hidden_dim, dtype=np.float32)
-        else:
-            init_m = tensors.get("init_memory")
-            self.init_mem = (
-                init_m.reshape(-1)[:hidden_dim].copy()
-                if exists(init_m)
-                else np.zeros(hidden_dim, dtype=np.float32)
-            )
-            self.enc0 = _merge("net.encoder.0", hidden_dim, obs_dim, True)
-            self.enc2 = _merge("net.encoder.2", hidden_dim, hidden_dim, True)
-            self.ih = _merge("net.cell.linear_ih", 3 * hidden_dim, hidden_dim, True)
-            self.hh = _merge("net.cell.linear_hh", 3 * hidden_dim, hidden_dim, False)
-            self.dec0 = _merge("net.decoder.0", head_dim, hidden_dim, True)
-            self.dec2 = _merge("net.decoder.2", act_dim, head_dim, True)
-        self.mem = self.init_mem.copy()
-
-    def reset(self) -> None:
-        self.mem = self.init_mem.copy()
-
-    def step(self, obs: np.ndarray) -> np.ndarray:
-        x = np.asarray(obs, dtype=np.float32)
-        if self.arch == "mlp":
-            h = _linear_tanh(self.enc0, x)
-            h = _linear_tanh(self.enc2, h)
-            return _linear_tanh(self.head, h)
-
-        h_dim = self.hidden_dim
-        enc = _linear_tanh(self.enc2, _linear_tanh(self.enc0, x))
-        g_ih = _linear(self.ih, enc)
-        g_hh = _linear(self.hh, self.mem)
-        r_gate = _sigmoid(g_ih[:h_dim] + g_hh[:h_dim])
-        z_gate = _sigmoid(g_ih[h_dim : 2 * h_dim] + g_hh[h_dim : 2 * h_dim])
-        n_cand = np.tanh(g_ih[2 * h_dim :] + r_gate * g_hh[2 * h_dim :])
-        self.mem = (1.0 - z_gate) * n_cand + z_gate * self.mem
-        return _linear_tanh(self.dec2, _linear_tanh(self.dec0, self.mem))
 
 
 def _capture_body_poses(model: mujoco.MjModel, data: mujoco.MjData) -> list[float]:
@@ -1038,6 +885,7 @@ _ROLLOUT_FNS = {
     "unitree_go2": unitree_go2_rollout,
     "so101": so101_rollout,
     "lunarlander": lunarlander_rollout,
+    "snake": snake_rollout,
 }
 
 
@@ -1050,6 +898,7 @@ def evaluate_populora_genome(
     env_params: Mapping[str, Any] | None = None,
     base_model_payload: Mapping[str, Any] | None = None,
     include_replay: bool = True,
+    respect_shared_seed: bool = True,
 ) -> dict[str, Any]:
     """Evaluate one PopuLoRA genome locally in native Python MuJoCo."""
     spec = get_task_spec(task_id)
@@ -1058,7 +907,21 @@ def evaluate_populora_genome(
         raise ValueError(f"Unsupported MuJoCo scene task '{task_id}'.")
 
     eff_seeds = list(default(seeds, spec.eval_seeds or (0, 1)))
-    eff_steps = int(default(max_steps, spec.max_steps or 250))
+    if spec.task_id == "snake":
+        eff_seeds = list(
+            snake_effective_seeds_for_genome(
+                eff_seeds,
+                genome,
+                env_params,
+                respect_shared_seed=respect_shared_seed,
+            )
+        )
+    eff_steps = (
+        max_steps
+        if spec.task_id == "snake" and max_steps is None
+        else int(default(max_steps, spec.max_steps or 250))
+    )
+    eff_stride = 1 if spec.task_id == "snake" else 2
     n = max(1, len(eff_seeds))
 
     rollouts = [
@@ -1067,7 +930,7 @@ def evaluate_populora_genome(
             seed=int(sd),
             max_steps=eff_steps,
             capture_poses=(include_replay and i == 0),
-            pose_stride=2,
+            pose_stride=eff_stride,
             env_params=env_params,
             base_model_payload=base_model_payload,
         )
@@ -1076,10 +939,12 @@ def evaluate_populora_genome(
 
     mean_ret = round(sum(float(r["return"]) for r in rollouts) / n, 1)
     min_steps = min(int(r["steps"]) for r in rollouts)
-    disp = _signed(mean_ret)
+    disp = signed(mean_ret, ".0f")
 
     if spec.task_id == "lunarlander":
         summary = _summarize_lunarlander_rollouts(rollouts, eff_seeds)
+    elif spec.task_id == "snake":
+        summary = _summarize_snake_rollouts(rollouts, eff_seeds)
     elif spec.task_id == "microduck":
         mean_x = round(sum(float(r["distance"]) for r in rollouts) / n, 3)
         mean_steps = round(sum(int(r["steps"]) for r in rollouts) / n, 1)
@@ -1090,7 +955,7 @@ def evaluate_populora_genome(
         abs_y = round(sum(float(r["abs_y"]) for r in rollouts) / n, 3)
         solved = min_steps >= eff_steps and mean_ret >= 180.0 and mean_x >= 0.35
         tier = "solved" if solved else ("mid" if (min_steps >= eff_steps * 0.75 and mean_ret >= 20.0) else "")
-        dx_txt = f"{_signed(mean_x, '.2f')}m"
+        dx_txt = f"{signed(mean_x, '.2f')}m"
         summary: dict[str, Any] = {
             "task": "microduck",
             "seeds": eff_seeds,
@@ -1118,7 +983,7 @@ def evaluate_populora_genome(
         trot_pct = round(sum(float(r["trot_pct"]) for r in rollouts) / n)
         solved = min_steps >= eff_steps and mean_ret >= 320.0 and mean_x >= 1.5
         tier = "solved" if solved else ("mid" if (min_steps >= eff_steps * 0.75 and mean_ret >= 80.0 and mean_x >= 0.25) else "")
-        dx_txt = f"{_signed(mean_x, '.2f')}m"
+        dx_txt = f"{signed(mean_x, '.2f')}m"
         summary = {
             "task": "unitree_go2",
             "seeds": eff_seeds,
@@ -1134,7 +999,7 @@ def evaluate_populora_genome(
             "primary_display": f"{disp} ({dx_txt})",
             "badge_text": f"{disp} · {dx_txt}",
             "tier": tier,
-            "secondary_text": f"steps {min_steps}/{eff_steps} · vx {_signed(mean_vx, '.2f')}m/s · clr {clear_mm:.1f}mm",
+            "secondary_text": f"steps {min_steps}/{eff_steps} · vx {signed(mean_vx, '.2f')}m/s · clr {clear_mm:.1f}mm",
         }
     else:
         lift_mm = round(sum(float(r["lift_mm"]) for r in rollouts) / n, 1)

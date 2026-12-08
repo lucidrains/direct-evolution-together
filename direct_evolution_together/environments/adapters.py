@@ -6,12 +6,14 @@ from .cartpole import CartPoleAdapter
 from .halfcheetah import HalfCheetahAdapter
 from .lunarlander import LunarLanderAdapter
 from .registry import get_task_spec
+from .snake import SnakeAdapter
 from .types import ControlTaskAdapter
 
 TASK_ADAPTERS: dict[str, ControlTaskAdapter] = {
     "cartpole": CartPoleAdapter(),
     "halfcheetah": HalfCheetahAdapter(),
     "lunarlander": LunarLanderAdapter(),
+    "snake": SnakeAdapter(),
 }
 
 

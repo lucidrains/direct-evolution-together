@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import threading
-from typing import Sequence
+from typing import Any, Mapping, Sequence
 
 import mujoco
 
@@ -18,6 +18,7 @@ from direct_evolution_together.populora_engine import populora_genome_hash
 from .adapters import TASK_ADAPTERS, get_task_adapter
 from .halfcheetah import HalfCheetahAdapter, get_halfcheetah_model, get_thread_halfcheetah_data
 from .registry import clamp_pop_for_task, get_task_spec, normalize_task_id
+from .snake import SnakeAdapter, snake_effective_seeds_for_genome
 
 
 def _any_genome_hash(genome: dict, length: int = 20) -> str:
@@ -118,9 +119,19 @@ def rollout_control_episode(
     max_steps: int | None = None,
     nudge: str | None = None,
     include_geoms: bool = False,
+    env_params: Mapping[str, Any] | None = None,
 ) -> dict[str, object]:
     """Run (or retrieve from LRU cache) a single control rollout for browser replay/eval."""
     spec = get_task_spec(task_id)
+    if env_params and spec.task_id in ("snake", "lunarlander"):
+        adapter = get_task_adapter(spec.task_id)
+        return adapter.rollout(
+            genome,
+            seed=int(seed),
+            max_steps=max_steps,
+            nudge=nudge,
+            env_params=env_params,
+        )
     eff_steps = spec.max_steps if max_steps is None else max(1, min(spec.max_steps, int(max_steps)))
     ro = _rollout_cached(spec.task_id, genome, seed=int(seed), max_steps=eff_steps, nudge=nudge)
     if include_geoms and spec.task_id == "halfcheetah":
@@ -180,6 +191,8 @@ def evaluate_control_batch(
     *,
     seeds: Sequence[int] | None = None,
     include_primary_rollout: bool = True,
+    env_params: Mapping[str, Any] | None = None,
+    respect_shared_seed: bool = True,
 ) -> list[dict[str, object]]:
     """Server-side cached batch evaluation for control grids and server-mode fallback."""
     spec = get_task_spec(task_id)
@@ -189,7 +202,26 @@ def evaluate_control_batch(
     for genome in genomes:
         g_hash = _any_genome_hash(genome, length=20)
         primary_ro: dict[str, object] | None = None
-        if isinstance(adapter, HalfCheetahAdapter):
+        if isinstance(adapter, SnakeAdapter):
+            eff_seeds = snake_effective_seeds_for_genome(
+                eval_seeds,
+                genome,
+                env_params,
+                respect_shared_seed=respect_shared_seed,
+            )
+            summary = adapter.evaluate(
+                genome,
+                seeds=eff_seeds,
+                env_params=env_params,
+                respect_shared_seed=False,
+            )
+            if include_primary_rollout and eff_seeds:
+                primary_ro = adapter.rollout(
+                    genome,
+                    seed=int(eff_seeds[0]),
+                    env_params=env_params,
+                )
+        elif isinstance(adapter, HalfCheetahAdapter):
             episodes: list[dict[str, object]] = []
             for idx, s in enumerate(eval_seeds):
                 if idx == 0 and include_primary_rollout:

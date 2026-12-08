@@ -184,21 +184,66 @@ def _make_populora_population(
     lora_targets: Sequence[str],
     policy_spec: dict[str, object],
 ) -> Population:
+    kwargs: dict[str, object] = dict(
+        pop_size=pop_size,
+        low_rank=low_rank,
+        lora_targets=tuple(lora_targets),
+    )
     if bool(policy_spec.get("adaptive_epsilon", False)):
-        return Population(
-            base_model,
-            pop_size=pop_size,
-            low_rank=low_rank,
-            lora_targets=tuple(lora_targets),
+        kwargs.update(
             adaptive_epsilon=True,
             epsilon_init=float(policy_spec.get("epsilon_init", 0.15)),
             sigma_granularity=str(policy_spec.get("sigma_granularity") or "weight"),
         )
-    return Population(
-        base_model,
-        pop_size=pop_size,
-        low_rank=low_rank,
-        lora_targets=tuple(lora_targets),
+    return Population(base_model, **kwargs)  # type: ignore[arg-type]
+
+
+def _snapshot_pop(pop: Population) -> tuple[dict[str, Tensor], dict[str, Tensor], list[Tensor]]:
+    down = {k: v.data.clone() for k, v in pop.weight_down.items()}
+    up = {k: v.data.clone() for k, v in pop.weight_up.items()}
+    sigmas = [t.data.clone() for t in pop._sigma_tensors()] if pop.adaptive_epsilon else []
+    return down, up, sigmas
+
+
+def _restore_pop_(
+    pop: Population,
+    snapshot: tuple[dict[str, Tensor], dict[str, Tensor], list[Tensor]],
+) -> None:
+    down, up, sigmas = snapshot
+    for k in pop.weight_down:
+        pop.weight_down[k].data.copy_(down[k])
+        pop.weight_up[k].data.copy_(up[k])
+    if pop.adaptive_epsilon and sigmas:
+        for dst, src in zip(pop._sigma_tensors(), sigmas):
+            dst.data.copy_(src)
+
+
+def _resolve_step_hyperparams(
+    policy_spec: Mapping[str, object],
+    rt: _GoalPopuloraRuntime,
+    generation: int,
+    mut_sigma: float,
+    *,
+    ref_mut_sigma: float,
+    sigma_mult_bounds: tuple[float, float],
+    eta_min: float,
+    eta_max: float,
+    weight_decay: float,
+) -> tuple[float, float, float, float, float]:
+    mult_lo, mult_hi = sigma_mult_bounds
+    sigma_mult = max(mult_lo, min(mult_hi, float(mut_sigma) / max(ref_mut_sigma, 1e-6)))
+    assert rt.eps_schedule is not None
+    eff_eps = (
+        float(policy_spec.get("epsilon_init", 0.15)) * sigma_mult
+        if bool(policy_spec.get("adaptive_epsilon", False))
+        else float(rt.eps_schedule(generation)) * sigma_mult
+    )
+    return (
+        sigma_mult,
+        eff_eps,
+        float(policy_spec.get("eta_min", eta_min)),
+        float(policy_spec.get("eta_max", eta_max)),
+        float(policy_spec.get("weight_decay", weight_decay)),
     )
 
 
@@ -377,6 +422,27 @@ def _persist_base_model_static_json(
         pass
 
 
+def _cache_and_persist_base_model(
+    model: nn.Module,
+    policy_spec: dict[str, object],
+    b_hash: str,
+    *,
+    save_pt: bool = False,
+) -> dict[str, object]:
+    with _BASE_MODEL_LOCK:
+        if save_pt or b_hash not in _BASE_MODEL_PAYLOADS:
+            _BASE_MODEL_STATES[b_hash] = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            _BASE_MODEL_PAYLOADS[b_hash] = serialize_base_model_payload(model, policy_spec, b_hash)
+        payload = _BASE_MODEL_PAYLOADS[b_hash]
+        state_copy = _BASE_MODEL_STATES[b_hash]
+    if save_pt and (b_dir := _custom_base_dir()) is not None:
+        pt_path = b_dir / f"{b_hash}.pt"
+        if not pt_path.exists():
+            torch.save(state_copy, pt_path)
+    _persist_base_model_static_json(b_hash, payload)
+    return payload
+
+
 def get_or_create_base_model(
     policy_spec: dict[str, object],
     *,
@@ -389,17 +455,7 @@ def get_or_create_base_model(
     if custom_state_dict is not None:
         model.load_state_dict(custom_state_dict, strict=False)
         b_hash = compute_base_model_hash(model)
-        with _BASE_MODEL_LOCK:
-            _BASE_MODEL_STATES[b_hash] = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            payload = serialize_base_model_payload(model, policy_spec, b_hash)
-            _BASE_MODEL_PAYLOADS[b_hash] = payload
-        b_dir = _custom_base_dir()
-        if b_dir is not None:
-            pt_path = b_dir / f"{b_hash}.pt"
-            if not pt_path.exists():
-                torch.save(_BASE_MODEL_STATES[b_hash], pt_path)
-        _persist_base_model_static_json(b_hash, payload)
-        return model, b_hash, payload
+        return model, b_hash, _cache_and_persist_base_model(model, policy_spec, b_hash, save_pt=True)
 
     if base_hash:
         with _BASE_MODEL_LOCK:
@@ -409,27 +465,12 @@ def get_or_create_base_model(
             model.load_state_dict(cached_state, strict=True)
             _persist_base_model_static_json(base_hash, cached_payload)
             return model, base_hash, cached_payload
-        b_dir = _custom_base_dir()
-        if b_dir is not None:
-            pt_path = b_dir / f"{base_hash}.pt"
-            if pt_path.is_file():
-                loaded = torch.load(pt_path, map_location="cpu", weights_only=True)
-                model.load_state_dict(loaded, strict=False)
-                payload = serialize_base_model_payload(model, policy_spec, base_hash)
-                with _BASE_MODEL_LOCK:
-                    _BASE_MODEL_STATES[base_hash] = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-                    _BASE_MODEL_PAYLOADS[base_hash] = payload
-                _persist_base_model_static_json(base_hash, payload)
-                return model, base_hash, payload
+        if (b_dir := _custom_base_dir()) is not None and (pt_path := b_dir / f"{base_hash}.pt").is_file():
+            model.load_state_dict(torch.load(pt_path, map_location="cpu", weights_only=True), strict=False)
+            return model, base_hash, _cache_and_persist_base_model(model, policy_spec, base_hash)
 
     b_hash = compute_base_model_hash(model)
-    with _BASE_MODEL_LOCK:
-        if b_hash not in _BASE_MODEL_PAYLOADS:
-            _BASE_MODEL_STATES[b_hash] = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            _BASE_MODEL_PAYLOADS[b_hash] = serialize_base_model_payload(model, policy_spec, b_hash)
-        payload = _BASE_MODEL_PAYLOADS[b_hash]
-    _persist_base_model_static_json(b_hash, payload)
-    return model, b_hash, payload
+    return model, b_hash, _cache_and_persist_base_model(model, policy_spec, b_hash)
 
 
 def populora_genome_hash(genome: dict, length: int = 20) -> str:
@@ -1242,15 +1283,17 @@ def evolve_populora_population(
     max_num_elites = int(policy_spec.get("max_num_elites") or 0)
     if max_num_elites > 0:
         n_elites = min(n_elites, max(1, max_num_elites))
-    eff_eta_min = float(policy_spec.get("eta_min", eta_min))
-    eff_eta_max = float(policy_spec.get("eta_max", eta_max))
-    assert rt.eps_schedule is not None
-    mult_lo, mult_hi = sigma_mult_bounds
-    sigma_mult = max(mult_lo, min(mult_hi, float(mut_sigma) / max(ref_mut_sigma, 1e-6)))
-    if bool(policy_spec.get("adaptive_epsilon", False)):
-        eff_eps = float(policy_spec.get("epsilon_init", 0.15)) * sigma_mult
-    else:
-        eff_eps = float(rt.eps_schedule(generation)) * sigma_mult
+    sigma_mult, eff_eps, eff_eta_min, eff_eta_max, _ = _resolve_step_hyperparams(
+        policy_spec,
+        rt,
+        generation,
+        mut_sigma,
+        ref_mut_sigma=ref_mut_sigma,
+        sigma_mult_bounds=sigma_mult_bounds,
+        eta_min=eta_min,
+        eta_max=eta_max,
+        weight_decay=weight_decay,
+    )
     swarm_bottom = swarm_bottom_dns if use_dns else 1.0
     swarm_cfg = dict(
         beta0=swarm_beta0,
@@ -1415,9 +1458,7 @@ def evolve_populora_broods(
     rt.pop = pre_pop
     rt.pop_base_hash = base_hash
     _restore_pending_brood_sigmas_(rt, pre_pop, genomes, hash_length=hash_length)
-    pre_down = {k: v.data.clone() for k, v in pre_pop.weight_down.items()}
-    pre_up = {k: v.data.clone() for k, v in pre_pop.weight_up.items()}
-    pre_sigmas = [t.data.clone() for t in pre_pop._sigma_tensors()] if pre_pop.adaptive_epsilon else []
+    pre_snap = _snapshot_pop(pre_pop)
     old_ids = [int(g["id"]) for g in genomes]
 
     next_genomes, top_score = evolve_populora_population(
@@ -1463,17 +1504,10 @@ def evolve_populora_broods(
         }, top_score
 
     pop = rt.pop
-    post_down = {k: v.data.clone() for k, v in pop.weight_down.items()}
-    post_up = {k: v.data.clone() for k, v in pop.weight_up.items()}
-    post_sigmas = [t.data.clone() for t in pop._sigma_tensors()] if pop.adaptive_epsilon else []
+    post_snap = _snapshot_pop(pop)
 
     # Restore pre-evolve parents & adaptive sigmas to produce `eff_brood` siblings per culled slot
-    for k in pop.weight_down:
-        pop.weight_down[k].data.copy_(pre_down[k])
-        pop.weight_up[k].data.copy_(pre_up[k])
-    if pop.adaptive_epsilon and pre_sigmas:
-        for dst, src in zip(pop._sigma_tensors(), pre_sigmas):
-            dst.data.copy_(src)
+    _restore_pop_(pop, pre_snap)
 
     cur_n = len(genomes)
     survivor_slots = [i for i in range(cur_n) if i not in set(culled_slots)] or list(range(cur_n))
@@ -1504,16 +1538,17 @@ def evolve_populora_broods(
         parent_pairs = surv_t[0].repeat(len(culled_slots), 2)
 
     culled_t = torch.tensor(culled_slots, dtype=torch.long, device=pop.device)
-    mult_lo, mult_hi = sigma_mult_bounds
-    sigma_mult = max(mult_lo, min(mult_hi, float(mut_sigma) / max(ref_mut_sigma, 1e-6)))
-    assert rt.eps_schedule is not None
-    if bool(policy_spec.get("adaptive_epsilon", False)):
-        eff_eps = float(policy_spec.get("epsilon_init", 0.15)) * sigma_mult
-    else:
-        eff_eps = float(rt.eps_schedule(generation)) * sigma_mult
-    eff_weight_decay = float(policy_spec.get("weight_decay", weight_decay))
-    eff_eta_min = float(policy_spec.get("eta_min", eta_min))
-    eff_eta_max = float(policy_spec.get("eta_max", eta_max))
+    _, eff_eps, eff_eta_min, eff_eta_max, eff_weight_decay = _resolve_step_hyperparams(
+        policy_spec,
+        rt,
+        generation,
+        mut_sigma,
+        ref_mut_sigma=ref_mut_sigma,
+        sigma_mult_bounds=sigma_mult_bounds,
+        eta_min=eta_min,
+        eta_max=eta_max,
+        weight_decay=weight_decay,
+    )
 
     parent_id_lists = [
         [old_ids[int(pair[0])], old_ids[int(pair[1])]]
@@ -1557,12 +1592,7 @@ def evolve_populora_broods(
                 rt.pending_brood_sigmas[str(cand["hash"])] = [t.data[c_slot].clone() for t in sigma_tensors]
 
     # Restore post-evolve state in cached Population
-    for k in pop.weight_down:
-        pop.weight_down[k].data.copy_(post_down[k])
-        pop.weight_up[k].data.copy_(post_up[k])
-    if pop.adaptive_epsilon and post_sigmas:
-        for dst, src in zip(pop._sigma_tensors(), post_sigmas):
-            dst.data.copy_(src)
+    _restore_pop_(pop, post_snap)
 
     broods = [
         {

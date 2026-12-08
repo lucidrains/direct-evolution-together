@@ -12,6 +12,7 @@ from typing import Iterable, Sequence
 from django.db import OperationalError, transaction
 from django.utils import timezone
 
+from direct_evolution_together._utils import rename_legacy_keys, safe_finite_float
 from direct_evolution_together.config import TrustPolicyConfig, get_config
 from direct_evolution_together.models import ContributorTrust, ExternalEvalResult
 
@@ -138,11 +139,8 @@ def sanitize_replay(raw_replay: object) -> dict[str, object] | None:
 
 
 def _safe_finite_float(raw: object, fallback: float = 0.0) -> float:
-    try:
-        val = float(raw)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return fallback
-    return val if math.isfinite(val) else fallback
+    out = safe_finite_float(raw, fallback)
+    return fallback if out is None else out
 
 
 def sanitize_topology(raw_topo: object) -> dict | None:
@@ -630,24 +628,13 @@ def _normalize_legacy_eval_payload(payload: dict) -> dict:
     if not isinstance(payload, dict):
         return payload
     out = dict(payload)
-    if "trajSample" in out and "traj_sample" not in out:
-        out["traj_sample"] = out.pop("trajSample")
-    raw_sum = out.get("summary")
-    if isinstance(raw_sum, dict) and any(k in raw_sum for k, _ in _LEGACY_SUMMARY_KEYS):
-        clean_sum = dict(raw_sum)
-        for old_k, new_k in _LEGACY_SUMMARY_KEYS:
-            if old_k in clean_sum:
-                v = clean_sum.pop(old_k)
-                clean_sum.setdefault(new_k, v)
-        out["summary"] = clean_sum
-    raw_rep = out.get("replay")
-    if isinstance(raw_rep, dict) and any(k in raw_rep for k, _ in _LEGACY_REPLAY_KEYS):
-        clean_rep = dict(raw_rep)
-        for old_k, new_k in _LEGACY_REPLAY_KEYS:
-            if old_k in clean_rep:
-                v = clean_rep.pop(old_k)
-                clean_rep.setdefault(new_k, v)
-        out["replay"] = clean_rep
+    rename_legacy_keys(out, (("trajSample", "traj_sample"),))
+    for field_name, key_map in (("summary", _LEGACY_SUMMARY_KEYS), ("replay", _LEGACY_REPLAY_KEYS)):
+        raw_sub = out.get(field_name)
+        if isinstance(raw_sub, dict) and any(k in raw_sub for k, _ in key_map):
+            clean_sub = dict(raw_sub)
+            rename_legacy_keys(clean_sub, key_map)
+            out[field_name] = clean_sub
     return out
 
 

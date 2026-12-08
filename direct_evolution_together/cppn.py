@@ -397,6 +397,33 @@ def _evolve_population_slots(
     broods: list[dict[str, object]] = []
     slot_idx = 0
 
+    def _emit_bred_slot(idx_a: int, idx_b: int, use_cross: bool, **mut_kw: object) -> None:
+        nonlocal slot_idx
+        candidates = [
+            CPPN.crossover_and_mutate(
+                parents[idx_a],
+                parents[idx_b],
+                use_crossover=use_cross,
+                **mut_kw,  # type: ignore[arg-type]
+            ).to_dict()
+            for _ in range(eff_brood)
+        ]
+        if eff_brood > 1:
+            parent_ids = (
+                [parents[idx_a].genome_id, parents[idx_b].genome_id]
+                if use_cross and parents[idx_a].genome_id != parents[idx_b].genome_id
+                else [parents[idx_a].genome_id]
+            )
+            broods.append({
+                "slot": slot_idx,
+                "parents": parent_ids,
+                "op": "crossover" if use_cross else "mutation",
+                "candidates": candidates,
+            })
+        else:
+            fixed.append({"slot": slot_idx, "genome": candidates[0]})
+        slot_idx += 1
+
     if liked:
         # Keep at least target_elites, and avoid dropping tied top-scorers by index bias.
         top_key = (scores[liked[0]], up_counts[liked[0]])
@@ -418,35 +445,14 @@ def _evolve_population_slots(
         for breed_i, (idx_a, idx_b, use_cross) in enumerate(sampled_liked):
             # Alternate between fine local polishers (keep silhouette) and broader explorers
             is_fine = (breed_i % 2 == 0)
-            eff_sigma = mut_sigma * (fine_sigma_scale if is_fine else broad_sigma_scale)
-            eff_rate = fine_mut_rate if is_fine else broad_mut_rate
-            eff_flip = fine_act_flip_rate if is_fine else broad_act_flip_rate
-            candidates = [
-                CPPN.crossover_and_mutate(
-                    parents[idx_a],
-                    parents[idx_b],
-                    use_crossover=use_cross,
-                    mut_sigma=eff_sigma,
-                    mut_rate=eff_rate,
-                    act_flip_rate=eff_flip,
-                ).to_dict()
-                for _ in range(eff_brood)
-            ]
-            if eff_brood > 1:
-                parent_ids = (
-                    [parents[idx_a].genome_id, parents[idx_b].genome_id]
-                    if use_cross and parents[idx_a].genome_id != parents[idx_b].genome_id
-                    else [parents[idx_a].genome_id]
-                )
-                broods.append({
-                    "slot": slot_idx,
-                    "parents": parent_ids,
-                    "op": "crossover" if use_cross else "mutation",
-                    "candidates": candidates,
-                })
-            else:
-                fixed.append({"slot": slot_idx, "genome": candidates[0]})
-            slot_idx += 1
+            _emit_bred_slot(
+                idx_a,
+                idx_b,
+                use_cross,
+                mut_sigma=mut_sigma * (fine_sigma_scale if is_fine else broad_sigma_scale),
+                mut_rate=fine_mut_rate if is_fine else broad_mut_rate,
+                act_flip_rate=fine_act_flip_rate if is_fine else broad_act_flip_rate,
+            )
 
         neutral_only = [i for i in ranked if scores[i] == 0]
         for imm in range(num_immigrants):
@@ -480,31 +486,7 @@ def _evolve_population_slots(
             crossover_rate=clamped_crossover,
         )
         for idx_a, idx_b, use_cross in sampled_neutral:
-            candidates = [
-                CPPN.crossover_and_mutate(
-                    parents[idx_a],
-                    parents[idx_b],
-                    use_crossover=use_cross,
-                    mut_sigma=mut_sigma,
-                    mut_rate=neutral_breed_mut_rate,
-                ).to_dict()
-                for _ in range(eff_brood)
-            ]
-            if eff_brood > 1:
-                parent_ids = (
-                    [parents[idx_a].genome_id, parents[idx_b].genome_id]
-                    if use_cross and parents[idx_a].genome_id != parents[idx_b].genome_id
-                    else [parents[idx_a].genome_id]
-                )
-                broods.append({
-                    "slot": slot_idx,
-                    "parents": parent_ids,
-                    "op": "crossover" if use_cross else "mutation",
-                    "candidates": candidates,
-                })
-            else:
-                fixed.append({"slot": slot_idx, "genome": candidates[0]})
-            slot_idx += 1
+            _emit_bred_slot(idx_a, idx_b, use_cross, mut_sigma=mut_sigma, mut_rate=neutral_breed_mut_rate)
         while slot_idx < pop_size:
             fixed.append({"slot": slot_idx, "genome": CPPN.random().to_dict()})
             slot_idx += 1
@@ -814,6 +796,81 @@ def load_cppn_bytes(
     return net.to_dict()
 
 
+def iter_zip_pt_members(
+    safe_name: str,
+    raw_bytes: bytes,
+    *,
+    max_strains: int = MAX_POPULATION_SIZE,
+    max_archive_bytes: int = MAX_ARCHIVE_BYTES,
+    max_member_bytes: int = MAX_CHECKPOINT_BYTES,
+    max_uncompressed_bytes: int = MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+) -> list[tuple[str, str, bytes]]:
+    """Safely extract `(clean_label, member_name, pt_bytes)` entries from an uploaded `.zip`."""
+    if not raw_bytes:
+        raise ValueError(f"{safe_name}: Zip archive is empty.")
+    if len(raw_bytes) > max_archive_bytes:
+        raise ValueError(
+            f"{safe_name}: Zip archive exceeds the {max_archive_bytes // (1024 * 1024)} MB size limit."
+        )
+    try:
+        zf_ctx = zipfile.ZipFile(io.BytesIO(raw_bytes), "r")
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"{safe_name}: Corrupt or invalid .zip archive.") from exc
+
+    with zf_ctx as zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_ZIP_ENTRIES:
+            raise ValueError(
+                f"{safe_name}: Zip archive contains too many entries ({len(infos)} > {MAX_ZIP_ENTRIES})."
+            )
+
+        pt_infos = []
+        for info in infos:
+            if info.is_dir():
+                continue
+            rel = PurePosixPath(info.filename)
+            if ".." in rel.parts:
+                raise ValueError(f"{safe_name}: Unsafe path inside zip archive.")
+            if "__MACOSX" in rel.parts or rel.name.startswith("._"):
+                continue
+            if rel.name.lower().endswith(".zip"):
+                raise ValueError(f"{safe_name}: Nested .zip archives are not permitted.")
+            if rel.name.lower().endswith(".pt"):
+                pt_infos.append(info)
+
+        if not pt_infos:
+            raise ValueError(f"{safe_name}: Zip archive contains no .pt weight files.")
+        if len(pt_infos) > max_strains:
+            raise ValueError(
+                f"{safe_name}: Contains {len(pt_infos)} checkpoints, exceeding remaining slot limit ({max_strains})."
+            )
+
+        entries: list[tuple[str, str, bytes]] = []
+        zip_stem = Path(safe_name).stem
+        total_extracted = 0
+        for info in pt_infos:
+            pt_bytes = _read_zip_member_bounded(
+                zf,
+                info,
+                max_member_bytes,
+                f"{safe_name} ({info.filename}): Checkpoint exceeds the {max_member_bytes // 1024} KB size limit.",
+            )
+            total_extracted += len(pt_bytes)
+            if total_extracted > max_uncompressed_bytes:
+                raise ValueError(
+                    f"{safe_name}: Extracted checkpoints exceed the {max_uncompressed_bytes // (1024 * 1024)} MB safety limit."
+                )
+            rel = PurePosixPath(info.filename)
+            if rel.stem.lower() == "weights" and rel.parent.name:
+                raw_label = rel.parent.name
+            elif rel.stem.lower() == "weights":
+                raw_label = zip_stem
+            else:
+                raw_label = rel.stem
+            entries.append((_clean_strain_label(raw_label), rel.name, pt_bytes))
+        return entries
+
+
 def parse_uploaded_strain_bytes(
     filename: str,
     raw_bytes: bytes,
@@ -834,74 +891,16 @@ def parse_uploaded_strain_bytes(
         return [(_clean_strain_label(Path(safe_name).stem), genome, raw_bytes)]
 
     if lower_name.endswith(".zip"):
-        if not raw_bytes:
-            raise ValueError(f"{safe_name}: Zip archive is empty.")
-        if len(raw_bytes) > MAX_ARCHIVE_BYTES:
-            raise ValueError(
-                f"{safe_name}: Zip archive exceeds the {MAX_ARCHIVE_BYTES // (1024 * 1024)} MB size limit."
+        return [
+            (
+                label,
+                load_cppn_bytes(pt_bytes, source_name=f"{safe_name} ({member_name})", assign_id=assign_ids),
+                pt_bytes,
             )
-        try:
-            zf_ctx = zipfile.ZipFile(io.BytesIO(raw_bytes), "r")
-        except zipfile.BadZipFile as exc:
-            raise ValueError(f"{safe_name}: Corrupt or invalid .zip archive.") from exc
-
-        with zf_ctx as zf:
-            infos = zf.infolist()
-            if len(infos) > MAX_ZIP_ENTRIES:
-                raise ValueError(
-                    f"{safe_name}: Zip archive contains too many entries ({len(infos)} > {MAX_ZIP_ENTRIES})."
-                )
-
-            pt_infos = []
-            for info in infos:
-                if info.is_dir():
-                    continue
-                rel = PurePosixPath(info.filename)
-                if ".." in rel.parts:
-                    raise ValueError(f"{safe_name}: Unsafe path inside zip archive.")
-                if "__MACOSX" in rel.parts or rel.name.startswith("._"):
-                    continue
-                if rel.name.lower().endswith(".zip"):
-                    raise ValueError(f"{safe_name}: Nested .zip archives are not permitted.")
-                if rel.name.lower().endswith(".pt"):
-                    pt_infos.append(info)
-
-            if not pt_infos:
-                raise ValueError(f"{safe_name}: Zip archive contains no .pt weight files.")
-            if len(pt_infos) > max_strains:
-                raise ValueError(
-                    f"{safe_name}: Contains {len(pt_infos)} checkpoints, exceeding remaining slot limit ({max_strains})."
-                )
-
-            results: list[tuple[str, dict, bytes]] = []
-            zip_stem = Path(safe_name).stem
-            total_extracted = 0
-            for info in pt_infos:
-                pt_bytes = _read_zip_member_bounded(
-                    zf,
-                    info,
-                    MAX_CHECKPOINT_BYTES,
-                    f"{safe_name} ({info.filename}): Checkpoint exceeds the {MAX_CHECKPOINT_BYTES // 1024} KB size limit.",
-                )
-                total_extracted += len(pt_bytes)
-                if total_extracted > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
-                    raise ValueError(
-                        f"{safe_name}: Extracted checkpoints exceed the {MAX_ARCHIVE_UNCOMPRESSED_BYTES // (1024 * 1024)} MB safety limit."
-                    )
-                rel = PurePosixPath(info.filename)
-                if rel.stem.lower() == "weights" and rel.parent.name:
-                    raw_label = rel.parent.name
-                elif rel.stem.lower() == "weights":
-                    raw_label = zip_stem
-                else:
-                    raw_label = rel.stem
-                genome = load_cppn_bytes(
-                    pt_bytes,
-                    source_name=f"{safe_name} ({rel.name})",
-                    assign_id=assign_ids,
-                )
-                results.append((_clean_strain_label(raw_label), genome, pt_bytes))
-            return results
+            for label, member_name, pt_bytes in iter_zip_pt_members(
+                safe_name, raw_bytes, max_strains=max_strains
+            )
+        ]
 
     raise ValueError(
         f"{safe_name}: Unsupported file format (upload downloaded .pt weights or .zip bundles)."

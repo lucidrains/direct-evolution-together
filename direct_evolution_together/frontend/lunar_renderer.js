@@ -84,20 +84,24 @@
     ];
   }
 
+  function clampFinite(raw, fallback, lo, hi) {
+    const num = Number(raw);
+    return Number.isFinite(num) ? Math.max(lo, Math.min(hi, num)) : fallback;
+  }
+
   function resolveLunarEnvParams(envParams) {
     const p = envParams && typeof envParams === "object" ? envParams : {};
-    const rawG = Number(p.gravity);
-    const gravity = Number.isFinite(rawG) ? Math.max(-11.99, Math.min(-0.1, rawG)) : GRAVITY;
     const rawW = p.enable_wind;
     const enableWind =
       typeof rawW === "boolean"
         ? rawW
         : /^(1|true|yes|on)$/i.test(String(rawW || "").trim());
-    const rawWP = Number(p.wind_power);
-    const windPower = Number.isFinite(rawWP) ? Math.max(0.0, Math.min(20.0, rawWP)) : 15.0;
-    const rawTP = Number(p.turbulence_power);
-    const turbulencePower = Number.isFinite(rawTP) ? Math.max(0.0, Math.min(2.0, rawTP)) : 1.5;
-    return { gravity, enableWind, windPower, turbulencePower };
+    return {
+      gravity: clampFinite(p.gravity, GRAVITY, -11.99, -0.1),
+      enableWind,
+      windPower: clampFinite(p.wind_power, 15.0, 0.0, 20.0),
+      turbulencePower: clampFinite(p.turbulence_power, 1.5, 0.0, 2.0),
+    };
   }
 
   function createLunarLanderV3Sim(plLib, envParams = null) {
@@ -683,6 +687,23 @@
     }
   }
 
+  function drawDescentTrail(ctx, toPx, frames, endIdx, targetSamples, lineWidth, burnAlpha, coastAlpha) {
+    if (endIdx < 1) return;
+    const stride = Math.max(1, Math.floor((endIdx + 1) / targetSamples));
+    for (let i = stride; i <= endIdx; i += stride) {
+      const prev = frames[Math.max(0, i - stride)];
+      const cur = frames[i];
+      const [x0, y0] = toPx(prev[0], prev[1]);
+      const [x1, y1] = toPx(cur[0], cur[1]);
+      ctx.strokeStyle = cur[8] > 0.01 ? `rgba(251, 146, 60, ${burnAlpha})` : `rgba(96, 165, 250, ${coastAlpha})`;
+      ctx.lineWidth = lineWidth;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.stroke();
+    }
+  }
+
   function renderLunarStaticCanvas(canvas, rollout, summary, maxSteps) {
     if (!canvas || !rollout || !Array.isArray(rollout.frames) || !rollout.frames.length) return;
     const ctx = canvas.getContext("2d");
@@ -697,22 +718,7 @@
     const total = frames.length;
 
     // Color-coded descent trajectory
-    if (total > 1) {
-      const stride = Math.max(1, Math.floor(total / 80));
-      for (let i = stride; i < total; i += stride) {
-        const prev = frames[Math.max(0, i - stride)];
-        const cur = frames[i];
-        const [x0, y0] = toPx(prev[0], prev[1]);
-        const [x1, y1] = toPx(cur[0], cur[1]);
-        const burning = cur[8] > 0.01;
-        ctx.strokeStyle = burning ? "rgba(251, 146, 60, 0.82)" : "rgba(96, 165, 250, 0.58)";
-        ctx.lineWidth = compact ? 1.4 : 2.0;
-        ctx.beginPath();
-        ctx.moveTo(x0, y0);
-        ctx.lineTo(x1, y1);
-        ctx.stroke();
-      }
-    }
+    drawDescentTrail(ctx, toPx, frames, total - 1, 80, compact ? 1.4 : 2.0, 0.82, 0.58);
 
     // Subtle mid-descent ghost
     if (total >= 12) {
@@ -776,21 +782,7 @@
     const frames = rollout.frames;
     const idx = Math.max(0, Math.min(frames.length - 1, frameIdx | 0));
 
-    if (idx > 0) {
-      const stride = Math.max(1, Math.floor(idx / 90));
-      for (let i = stride; i <= idx; i += stride) {
-        const prev = frames[Math.max(0, i - stride)];
-        const cur = frames[i];
-        const [x0, y0] = toPx(prev[0], prev[1]);
-        const [x1, y1] = toPx(cur[0], cur[1]);
-        ctx.strokeStyle = cur[8] > 0.01 ? "rgba(251, 146, 60, 0.78)" : "rgba(96, 165, 250, 0.50)";
-        ctx.lineWidth = compact ? 1.2 : 1.8;
-        ctx.beginPath();
-        ctx.moveTo(x0, y0);
-        ctx.lineTo(x1, y1);
-        ctx.stroke();
-      }
-    }
+    drawDescentTrail(ctx, toPx, frames, idx, 90, compact ? 1.2 : 1.8, 0.78, 0.50);
 
     const isCrashedEnd = rollout.outcome === "crashed" && idx >= frames.length - 1;
     drawLanderCraft(ctx, toPx, frames[idx], isCrashedEnd, idx, compact);

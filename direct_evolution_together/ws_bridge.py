@@ -9,6 +9,7 @@ import nimporter_plus  # noqa: F401 - registers Nim import hook
 from django.db import close_old_connections
 
 from direct_evolution_together import mummy_ws
+from direct_evolution_together._utils import compact_json as _compact_json, rename_legacy_keys
 from direct_evolution_together.cppn import (
     MAX_BROOD_SIZE,
     MIN_BROOD_SIZE,
@@ -35,17 +36,14 @@ from direct_evolution_together.islands import (
     IslandConfig,
     build_island_state_doc,
     build_lineage_from_genomes as _build_lineage_from_genomes,
-    compact_json as _compact_json,
     create_island_population,
     ensure_lobby_goal_islands,
     flush_island_states,
     get_lobby_goal_island_config,
-    get_lobby_goal_island_overrides,
     load_or_init_island,
     persist_island_state_row,
     restore_room_island_summaries,
     run_island_migration,
-    split_goal_into_islands,
 )
 from direct_evolution_together.models import ChatMessage, RoomEvolutionState
 from direct_evolution_together.populora_engine import (
@@ -86,17 +84,6 @@ _LEGACY_GENOME_KEY_MAP = (
 )
 
 
-def _rename_legacy_keys(obj: dict, mapping: tuple[tuple[str, str], ...]) -> bool:
-    changed = False
-    for old_key, new_key in mapping:
-        if old_key in obj:
-            val = obj.pop(old_key)
-            if new_key not in obj:
-                obj[new_key] = val
-            changed = True
-    return changed
-
-
 def _ensure_state_uuids(state_json: str) -> tuple[str, bool]:
     """Backfill short UUIDs and migrate legacy camelCase keys on persisted DB room states."""
     try:
@@ -108,17 +95,17 @@ def _ensure_state_uuids(state_json: str) -> tuple[str, bool]:
 
     changed = False
     if isinstance(parsed.get("params"), dict):
-        changed |= _rename_legacy_keys(parsed["params"], _LEGACY_PARAM_KEY_MAP)
+        changed |= rename_legacy_keys(parsed["params"], _LEGACY_PARAM_KEY_MAP)
     for goal in parsed["goals"]:
         if not isinstance(goal, dict):
             continue
-        changed |= _rename_legacy_keys(goal, _LEGACY_GOAL_KEY_MAP)
+        changed |= rename_legacy_keys(goal, _LEGACY_GOAL_KEY_MAP)
         if isinstance(goal.get("params"), dict):
-            changed |= _rename_legacy_keys(goal["params"], _LEGACY_PARAM_KEY_MAP)
+            changed |= rename_legacy_keys(goal["params"], _LEGACY_PARAM_KEY_MAP)
         id_to_uuid: dict[int, str] = {}
         for g in goal.get("genomes") or []:
             if isinstance(g, dict):
-                changed |= _rename_legacy_keys(g, _LEGACY_GENOME_KEY_MAP)
+                changed |= rename_legacy_keys(g, _LEGACY_GENOME_KEY_MAP)
                 had = bool(normalize_short_uuid(g.get("uuid")))
                 u = ensure_genome_uuid(g)
                 if not had:
@@ -128,7 +115,7 @@ def _ensure_state_uuids(state_json: str) -> tuple[str, bool]:
                     id_to_uuid[gid] = u
         for node in goal.get("lineage") or []:
             if isinstance(node, dict):
-                changed |= _rename_legacy_keys(node, _LEGACY_GENOME_KEY_MAP)
+                changed |= rename_legacy_keys(node, _LEGACY_GENOME_KEY_MAP)
                 cur_u = normalize_short_uuid(node.get("uuid"))
                 gid = node.get("id")
                 if not cur_u:
@@ -141,10 +128,10 @@ def _ensure_state_uuids(state_json: str) -> tuple[str, bool]:
                     changed = True
     if not changed:
         return state_json, False
-    return json.dumps(parsed, separators=(",", ":")), True
+    return _compact_json(parsed), True
 
 
-def _build_goal_entry(
+def build_goal_entry(
     name: str,
     task: str,
     pop_size: int,
@@ -173,11 +160,16 @@ def _build_goal_entry(
         entry["island_pop_size"] = eff_pop
     if clean_env:
         entry["env_params"] = clean_env
+    if spec.default_max_votes is not None:
+        entry["max_votes_per_user"] = int(spec.default_max_votes)
     if spec.default_elite_frac is not None:
         entry["elite_frac"] = float(spec.default_elite_frac)
     if spec.default_brood_size > 1:
         entry["brood_size"] = int(spec.default_brood_size)
     return entry
+
+
+_build_goal_entry = build_goal_entry
 
 
 def _resolve_lobby_goal_pop(task_pop: int | None, pop_override: int | None, image_pop: int = 30) -> int:
@@ -204,8 +196,8 @@ def _build_goals_payload(
         else:
             name, task = str(item), "image"
             target_pop = _resolve_lobby_goal_pop(None, pop_size, image_pop=image_pop)
-        entries.append(_build_goal_entry(name, task, target_pop, env_params=env_params, room=room))
-    return json.dumps(entries, separators=(",", ":"))
+        entries.append(build_goal_entry(name, task, target_pop, env_params=env_params, room=room))
+    return _compact_json(entries)
 
 
 def build_room_state_json(
@@ -215,7 +207,7 @@ def build_room_state_json(
     task: str = "image",
     env_params: object = None,
     min_votes: int | None = None,
-    max_votes_per_user: int = 20,
+    max_votes_per_user: int | None = None,
     mut_sigma: float = 0.30,
     elite_frac: float | None = None,
     default_elite_fallback: float = 0.20,
@@ -230,9 +222,14 @@ def build_room_state_json(
     clean_task = normalize_task_id(task)
     spec = get_task_spec(clean_task)
     clean_env = sanitize_task_env_params(clean_task, env_params)
+    eff_max_votes = (
+        int(spec.default_max_votes)
+        if max_votes_per_user is None and spec.default_max_votes is not None
+        else int(20 if max_votes_per_user is None else max_votes_per_user)
+    )
     eff_min_votes = spec.default_min_votes if min_votes is None else int(min_votes)
     if spec.kind == "control":
-        eff_min_votes = max(1, min(eff_min_votes, int(max_votes_per_user)))
+        eff_min_votes = max(1, min(eff_min_votes, eff_max_votes))
     eff_elite_frac = (
         default_elite_for_task(clean_task, default_elite_fallback)
         if elite_frac is None
@@ -244,7 +241,7 @@ def build_room_state_json(
     )
     ic = IslandConfig.coerce(island_config)
     params: dict[str, object] = {
-        "max_votes_per_user": int(max_votes_per_user),
+        "max_votes_per_user": int(eff_max_votes),
         "min_votes": int(eff_min_votes),
         "mut_sigma": float(mut_sigma),
         "elite_frac": float(eff_elite_frac),
@@ -275,12 +272,11 @@ def build_room_state_json(
         goal_doc["island_config"] = ic.to_dict()
     if clean_env:
         goal_doc["env_params"] = clean_env
-    return json.dumps(
+    return _compact_json(
         {
             "default_params": params,
             "goals": [goal_doc],
-        },
-        separators=(",", ":"),
+        }
     )
 
 
@@ -385,6 +381,10 @@ def _ensure_lobby_default_goals(
                     1,
                     int(p.get("max_votes_per_user", base_params.get("max_votes_per_user", fallback_max_votes))),
                 )
+                if task_spec.default_max_votes is not None and t_max_votes < int(task_spec.default_max_votes):
+                    t_max_votes = int(task_spec.default_max_votes)
+                    p["max_votes_per_user"] = t_max_votes
+                    changed = True
                 t_min_votes = max(1, min(task_spec.default_min_votes, t_max_votes))
                 if int(p.get("min_votes", 0)) != t_min_votes:
                     p["min_votes"] = t_min_votes
@@ -442,12 +442,13 @@ def _ensure_lobby_default_goals(
                         g["phase"] = "simulating" if task_spec.sim_phase_enabled else "voting"
                         g["sim_completed"] = 0
                         changed = True
+    lobby_specs = get_config().get_lobby_goal_specs()
     added: list[dict] = []
     default_goal_max_votes = max(
         1,
         int(base_params.get("max_votes_per_user", default_max_votes or fallback_max_votes)),
     )
-    for name, task, cap_pop in get_config().get_lobby_goal_specs():
+    for name, task, cap_pop in lobby_specs:
         if name in existing:
             continue
         spec = get_task_spec(task)
@@ -458,9 +459,14 @@ def _ensure_lobby_default_goals(
             if lobby_ic is not None
             else create_task_population(task, t_pop)
         )
+        goal_max_votes = (
+            max(1, int(spec.default_max_votes))
+            if spec.default_max_votes is not None
+            else default_goal_max_votes
+        )
         params: dict[str, object] = {
-            "max_votes_per_user": default_goal_max_votes,
-            "min_votes": max(0, min(int(spec.default_min_votes), default_goal_max_votes)),
+            "max_votes_per_user": goal_max_votes,
+            "min_votes": max(0, min(int(spec.default_min_votes), goal_max_votes)),
             "mut_sigma": float(base_params.get("mut_sigma", default_mut_sigma)),
             "elite_frac": default_elite_for_task(task, float(base_params.get("elite_frac", default_elite_fallback))),
             "crossover_rate": float(base_params.get("crossover_rate", default_crossover_rate)),
@@ -483,13 +489,10 @@ def _ensure_lobby_default_goals(
             new_goal_doc["island_config"] = ic_dict
             new_goal_doc["island_pop_size"] = t_pop
             persist_island_state_row("lobby", name, 0, build_island_state_doc(genomes, task=task, generation=0))
-        default_env = sanitize_task_env_params(task, None)
-        if default_env:
+        if default_env := sanitize_task_env_params(task, None):
             new_goal_doc["env_params"] = default_env
         added.append(new_goal_doc)
-    lobby_order_map = {
-        name: idx for idx, (name, _, _) in enumerate(get_config().get_lobby_goal_specs())
-    }
+    lobby_order_map = {name: idx for idx, (name, _, _) in enumerate(lobby_specs)}
     combined_goals = list(parsed["goals"]) + added
     ordered_goals = sorted(
         enumerate(combined_goals),
@@ -507,7 +510,7 @@ def _ensure_lobby_default_goals(
         return state_json, False
 
     parsed["goals"] = new_goal_list
-    return json.dumps(parsed, separators=(",", ":")), True
+    return _compact_json(parsed), True
 
 
 def seed_from_db(default_pop_size: int | None = None, default_max_votes: int | None = None) -> None:
@@ -589,6 +592,167 @@ def flush_pending_messages() -> int:
     return len(items)
 
 
+def _handle_init_room_job(room: str, goal_name: str, task: str, pop_size: int, job: dict) -> None:
+    if _persist_to_db:
+        close_old_connections()
+        saved_row = RoomEvolutionState.objects.filter(room=room).first()
+        if saved_row is not None:
+            st_json, st_changed = _ensure_state_uuids(saved_row.state_json)
+            if st_changed:
+                saved_row.state_json = st_json
+                saved_row.save(update_fields=["state_json", "updated_at"])
+            sync_genome_counter(_max_genome_id_in_state(st_json))
+            mummy_ws.restore_room_state(room, st_json)
+            restore_room_island_summaries(room)
+            return
+
+    initial_goal = goal_name.strip()
+    if initial_goal:
+        goal_specs: tuple[tuple[str, str, int | None], ...] = ((initial_goal, task, pop_size),)
+    elif room != "lobby":
+        goal_specs = ()
+    else:
+        goal_specs = get_config().get_lobby_goal_specs()
+
+    mummy_ws.apply_room_init(
+        room,
+        _build_goals_payload(
+            goal_specs,
+            pop_size=pop_size,
+            env_params=job.get("env_params") if initial_goal else None,
+            room=room,
+        ),
+    )
+
+
+def _handle_create_goal_job(
+    room: str, goal_name: str, task: str, pop_size: int, ic: IslandConfig, job: dict
+) -> None:
+    genomes = (
+        create_island_population(task, pop_size, room=room, goal=goal_name, island_id=0)
+        if ic.enabled
+        else create_task_population(task, pop_size)
+    )
+    clean_env = sanitize_task_env_params(task, job.get("env_params"))
+    mummy_ws.apply_goal_create_with_env(
+        room,
+        goal_name,
+        job["username"],
+        _compact_json(genomes),
+        _compact_json(clean_env) if clean_env else "{}",
+    )
+
+
+def _handle_evolve_job(
+    room: str, goal_name: str, task: str, pop_size: int, island_id: int, ic: IslandConfig, job: dict
+) -> None:
+    spec = get_task_spec(task)
+    brood_size = max(MIN_BROOD_SIZE, min(MAX_BROOD_SIZE, int(job.get("brood_size", 1))))
+    gen_idx = int(job.get("generation", 0))
+    mut_sigma_val = float(job.get("mut_sigma", 0.30))
+    elite_frac_val = float(job.get("elite_frac", 0.25 if spec.genome_kind == "populora" else 0.20))
+    crossover_rate_val = float(job.get("crossover_rate", 0.75))
+    prev_genomes = list(job.get("genomes") or [])
+    scores_list = list(job.get("scores") or [])
+    up_counts_list = list(job.get("up_counts") or [])
+    eval_map: dict[str, dict] = {}
+    pop_fits: list[float] | None = None
+    pop_descs = None
+    brood_doc = None
+    next_genomes_out = None
+
+    if spec.genome_kind == "populora" and spec.policy_spec is not None:
+        close_old_connections()
+        eval_map = (
+            fetch_room_eval_map(room, goal_name, gen_idx, island_id=island_id, trusted_only=True)
+            or fetch_room_eval_map(room, goal_name, gen_idx, island_id=island_id, trusted_only=False)
+        )
+        evo_kwargs = dict(
+            room=room,
+            goal=goal_name,
+            task_id=spec.task_id,
+            generation=gen_idx,
+            policy_spec=spec.policy_spec,
+            genome_dicts=prev_genomes,
+            scores=scores_list,
+            up_counts=up_counts_list,
+            island_id=island_id,
+            eval_by_hash=eval_map,
+            mut_sigma=mut_sigma_val,
+            pop_size=pop_size,
+            elite_frac=elite_frac_val,
+            max_horizon=max(1, spec.max_steps),
+        )
+        if brood_size > 1:
+            brood_doc, top_score = evolve_populora_broods(**evo_kwargs, brood_size=brood_size)
+        else:
+            next_genomes_out, top_score = evolve_populora_population(**evo_kwargs)
+        pop_fits, pop_descs = get_last_populora_eval_signals(room, goal_name, island_id=island_id)
+    else:
+        cppn_kwargs = dict(
+            mut_sigma=mut_sigma_val,
+            pop_size=pop_size,
+            elite_frac=elite_frac_val,
+            crossover_rate=crossover_rate_val,
+        )
+        if brood_size > 1:
+            brood_doc, top_score = evolve_population_broods(
+                prev_genomes, scores_list, up_counts_list, **cppn_kwargs, brood_size=brood_size
+            )
+        else:
+            next_genomes_out, top_score = evolve_population(
+                prev_genomes, scores_list, up_counts_list, **cppn_kwargs
+            )
+
+    if ic.enabled:
+        mig = run_island_migration(
+            room=room,
+            goal=goal_name,
+            island_id=island_id,
+            generation=gen_idx,
+            ic=ic,
+            prev_genomes=prev_genomes,
+            next_genomes=next_genomes_out,
+            scores=scores_list,
+            up_counts=up_counts_list,
+            eval_map=eval_map,
+            elite_frac=elite_frac_val,
+            mut_sigma=mut_sigma_val,
+            populora_fits=pop_fits,
+            populora_descriptors=pop_descs,
+            brood_doc=brood_doc,
+        )
+        if mig.brood_doc is not None:
+            mummy_ws.apply_island_brood(
+                room, goal_name, island_id, _compact_json(mig.brood_doc),
+                int(top_score), mig.sent_count, mig.recv_count, mig.remaining_inbox, mig.event_json,
+            )
+        else:
+            mummy_ws.apply_island_evolve(
+                room, goal_name, island_id, _compact_json(mig.next_genomes or []),
+                int(top_score), float(mig.best_score) if mig.best_score is not None else 0.0,
+                mig.best_score is not None, mig.sent_count, mig.recv_count, mig.remaining_inbox, mig.event_json,
+            )
+    elif brood_doc is not None:
+        mummy_ws.apply_goal_brood(room, goal_name, _compact_json(brood_doc), int(top_score))
+    else:
+        mummy_ws.apply_goal_evolve(room, goal_name, _compact_json(next_genomes_out or []), int(top_score))
+
+
+def _cancel_failed_evo_job(kind: str, room: str, goal_name: str, island_id: int) -> None:
+    try:
+        if kind == "evolve" and room and goal_name:
+            mummy_ws.cancel_island_evolve(room, goal_name, island_id)
+        elif kind == "load_island" and room and goal_name:
+            mummy_ws.cancel_island_load(room, goal_name, island_id)
+        elif kind == "create" and room and goal_name:
+            mummy_ws.cancel_goal_create(room, goal_name)
+        elif kind == "init_room" and room:
+            mummy_ws.apply_room_init(room, "[]")
+    except Exception:
+        pass
+
+
 def flush_evo_jobs() -> int:
     """Process pending PyTorch CPPN/PopuLoRA initialization, lazy island load, and evolution jobs from Mummy."""
     raw = mummy_ws.drain_evo_jobs()
@@ -609,192 +773,16 @@ def flush_evo_jobs() -> int:
             task = normalize_task_id(job.get("task", "image"))
             pop_size = clamp_pop_for_task(task, int(job.get("population_size") or default_pop_for_task(task)))
             if kind == "init_room":
-                if _persist_to_db:
-                    close_old_connections()
-                    saved_row = RoomEvolutionState.objects.filter(room=room).first()
-                    if saved_row is not None:
-                        st_json, st_changed = _ensure_state_uuids(saved_row.state_json)
-                        if st_changed:
-                            saved_row.state_json = st_json
-                            saved_row.save(update_fields=["state_json", "updated_at"])
-                        sync_genome_counter(_max_genome_id_in_state(st_json))
-                        mummy_ws.restore_room_state(room, st_json)
-                        restore_room_island_summaries(room)
-                        processed += 1
-                        continue
-                initial_goal = goal_name.strip()
-                if initial_goal:
-                    goal_specs: tuple[tuple[str, str, int | None], ...] = ((initial_goal, task, pop_size),)
-                elif room != "lobby":
-                    goal_specs = ()
-                else:
-                    goal_specs = get_config().get_lobby_goal_specs()
-                mummy_ws.apply_room_init(
-                    room,
-                    _build_goals_payload(
-                        goal_specs,
-                        pop_size=pop_size,
-                        env_params=job.get("env_params") if initial_goal else None,
-                        room=room,
-                    ),
-                )
+                _handle_init_room_job(room, goal_name, task, pop_size, job)
             elif kind == "load_island":
                 state_json, pending_imm = load_or_init_island(
                     room, goal_name, island_id, task=task, pop_size=pop_size, persist=_persist_to_db
                 )
                 mummy_ws.apply_island_loaded(room, goal_name, island_id, state_json, pending_imm, False)
             elif kind == "create":
-                if ic.enabled:
-                    genomes = create_island_population(
-                        task,
-                        pop_size,
-                        room=room,
-                        goal=goal_name,
-                        island_id=0,
-                    )
-                else:
-                    genomes = create_task_population(task, pop_size)
-                clean_env = sanitize_task_env_params(task, job.get("env_params"))
-                mummy_ws.apply_goal_create_with_env(
-                    room,
-                    goal_name,
-                    job["username"],
-                    json.dumps(genomes, separators=(",", ":")),
-                    json.dumps(clean_env, separators=(",", ":")) if clean_env else "{}",
-                )
+                _handle_create_goal_job(room, goal_name, task, pop_size, ic, job)
             elif kind == "evolve":
-                spec = get_task_spec(task)
-                brood_size = max(MIN_BROOD_SIZE, min(MAX_BROOD_SIZE, int(job.get("brood_size", 1))))
-                gen_idx = int(job.get("generation", 0))
-                mut_sigma_val = float(job.get("mut_sigma", 0.30))
-                elite_frac_val = float(job.get("elite_frac", 0.25 if spec.genome_kind == "populora" else 0.20))
-                crossover_rate_val = float(job.get("crossover_rate", 0.75))
-                prev_genomes = list(job.get("genomes") or [])
-                scores_list = list(job.get("scores") or [])
-                up_counts_list = list(job.get("up_counts") or [])
-                eval_map: dict[str, dict] = {}
-                pop_fits: list[float] | None = None
-                pop_descs = None
-
-                if spec.genome_kind == "populora" and spec.policy_spec is not None:
-                    close_old_connections()
-                    eval_map = fetch_room_eval_map(
-                        room, goal_name, gen_idx, island_id=island_id, trusted_only=True
-                    )
-                    if not eval_map:
-                        eval_map = fetch_room_eval_map(
-                            room, goal_name, gen_idx, island_id=island_id, trusted_only=False
-                        )
-                    if brood_size > 1:
-                        brood_doc, top_score = evolve_populora_broods(
-                            room=room,
-                            goal=goal_name,
-                            task_id=spec.task_id,
-                            generation=gen_idx,
-                            policy_spec=spec.policy_spec,
-                            genome_dicts=prev_genomes,
-                            scores=scores_list,
-                            up_counts=up_counts_list,
-                            island_id=island_id,
-                            eval_by_hash=eval_map,
-                            mut_sigma=mut_sigma_val,
-                            pop_size=pop_size,
-                            elite_frac=elite_frac_val,
-                            brood_size=brood_size,
-                            max_horizon=max(1, spec.max_steps),
-                        )
-                        next_genomes_out = None
-                    else:
-                        next_genomes_out, top_score = evolve_populora_population(
-                            room=room,
-                            goal=goal_name,
-                            task_id=spec.task_id,
-                            generation=gen_idx,
-                            policy_spec=spec.policy_spec,
-                            genome_dicts=prev_genomes,
-                            scores=scores_list,
-                            up_counts=up_counts_list,
-                            island_id=island_id,
-                            eval_by_hash=eval_map,
-                            mut_sigma=mut_sigma_val,
-                            pop_size=pop_size,
-                            elite_frac=elite_frac_val,
-                            max_horizon=max(1, spec.max_steps),
-                        )
-                        brood_doc = None
-                    pop_fits, pop_descs = get_last_populora_eval_signals(room, goal_name, island_id=island_id)
-                elif brood_size > 1:
-                    brood_doc, top_score = evolve_population_broods(
-                        prev_genomes,
-                        scores_list,
-                        up_counts_list,
-                        mut_sigma=mut_sigma_val,
-                        pop_size=pop_size,
-                        elite_frac=elite_frac_val,
-                        crossover_rate=crossover_rate_val,
-                        brood_size=brood_size,
-                    )
-                    next_genomes_out = None
-                else:
-                    next_genomes_out, top_score = evolve_population(
-                        prev_genomes,
-                        scores_list,
-                        up_counts_list,
-                        mut_sigma=mut_sigma_val,
-                        pop_size=pop_size,
-                        elite_frac=elite_frac_val,
-                        crossover_rate=crossover_rate_val,
-                    )
-                    brood_doc = None
-
-                if ic.enabled:
-                    mig = run_island_migration(
-                        room=room,
-                        goal=goal_name,
-                        island_id=island_id,
-                        generation=gen_idx,
-                        ic=ic,
-                        prev_genomes=prev_genomes,
-                        next_genomes=next_genomes_out,
-                        scores=scores_list,
-                        up_counts=up_counts_list,
-                        eval_map=eval_map,
-                        elite_frac=elite_frac_val,
-                        mut_sigma=mut_sigma_val,
-                        populora_fits=pop_fits,
-                        populora_descriptors=pop_descs,
-                        brood_doc=brood_doc,
-                    )
-                    if mig.brood_doc is not None:
-                        mummy_ws.apply_island_brood(
-                            room,
-                            goal_name,
-                            island_id,
-                            _compact_json(mig.brood_doc),
-                            int(top_score),
-                            mig.sent_count,
-                            mig.recv_count,
-                            mig.remaining_inbox,
-                            mig.event_json,
-                        )
-                    else:
-                        mummy_ws.apply_island_evolve(
-                            room,
-                            goal_name,
-                            island_id,
-                            _compact_json(mig.next_genomes or []),
-                            int(top_score),
-                            float(mig.best_score) if mig.best_score is not None else 0.0,
-                            mig.best_score is not None,
-                            mig.sent_count,
-                            mig.recv_count,
-                            mig.remaining_inbox,
-                            mig.event_json,
-                        )
-                elif brood_doc is not None:
-                    mummy_ws.apply_goal_brood(room, goal_name, _compact_json(brood_doc), int(top_score))
-                else:
-                    mummy_ws.apply_goal_evolve(room, goal_name, _compact_json(next_genomes_out or []), int(top_score))
+                _handle_evolve_job(room, goal_name, task, pop_size, island_id, ic, job)
             processed += 1
         except Exception as exc:
             import sys
@@ -803,26 +791,7 @@ def flush_evo_jobs() -> int:
                 file=sys.stderr,
                 flush=True,
             )
-            if kind == "evolve" and room and goal_name:
-                try:
-                    mummy_ws.cancel_island_evolve(room, goal_name, island_id)
-                except Exception:
-                    pass
-            elif kind == "load_island" and room and goal_name:
-                try:
-                    mummy_ws.cancel_island_load(room, goal_name, island_id)
-                except Exception:
-                    pass
-            elif kind == "create" and room and goal_name:
-                try:
-                    mummy_ws.cancel_goal_create(room, goal_name)
-                except Exception:
-                    pass
-            elif kind == "init_room" and room:
-                try:
-                    mummy_ws.apply_room_init(room, "[]")
-                except Exception:
-                    pass
+            _cancel_failed_evo_job(kind, room, goal_name, island_id)
     return processed
 
 
@@ -901,7 +870,7 @@ def start_ws_server(
                 int(countdown_ms),
                 bool(min_votes_override),
             )
-        mummy_ws.set_default_population_size(eff_default_pop)
+        mummy_ws.set_default_population_size(eff_default_pop, eff_pop_override is not None)
         mummy_ws.set_default_max_votes(int(max_votes))
         mummy_ws.set_default_ga_params(float(mut_sigma), float(elite_frac), float(crossover_rate))
         mummy_ws.set_default_brood_size(max(MIN_BROOD_SIZE, min(MAX_BROOD_SIZE, int(brood_size))))
@@ -932,6 +901,41 @@ def start_ws_server(
         )
         _worker_thread.start()
         _started = True
+
+
+def start_ws_server_from_settings(
+    settings_obj: object,
+    *,
+    seed: bool = True,
+    **overrides: object,
+) -> None:
+    """Start the Nim Mummy WS server using canonical Django settings attributes."""
+    kwargs: dict[str, object] = {
+        "host": getattr(settings_obj, "WS_HOST"),
+        "port": getattr(settings_obj, "WS_PORT"),
+        "seed": seed,
+        "pop_size": getattr(settings_obj, "POPULATION_SIZE"),
+        "pop_size_override": getattr(settings_obj, "POPULATION_SIZE_OVERRIDE"),
+        "min_votes": (
+            getattr(settings_obj, "MIN_VOTES")
+            if getattr(settings_obj, "MIN_VOTES_EXPLICIT", False)
+            else None
+        ),
+        "min_votes_override": getattr(settings_obj, "MIN_VOTES_OVERRIDE"),
+        "countdown_ms": getattr(settings_obj, "COUNTDOWN_MS"),
+        "max_votes": getattr(settings_obj, "MAX_VOTES_PER_USER"),
+        "mut_sigma": getattr(settings_obj, "MUTATION_SIGMA"),
+        "elite_frac": getattr(settings_obj, "ELITE_FRAC"),
+        "crossover_rate": getattr(settings_obj, "CROSSOVER_RATE"),
+        "brood_size": getattr(settings_obj, "BROOD_SIZE"),
+        "admin_password": getattr(settings_obj, "ADMIN_PASSWORD"),
+        "evolve_token": getattr(settings_obj, "EVOLVE_NOW_TOKEN"),
+        "island_config": getattr(settings_obj, "DEFAULT_ISLAND_CONFIG"),
+        "max_hot_islands": getattr(settings_obj, "MAX_HOT_ISLANDS"),
+        "island_idle_evict_ms": getattr(settings_obj, "ISLAND_IDLE_EVICT_MS"),
+    }
+    kwargs.update(overrides)
+    start_ws_server(**kwargs)  # type: ignore[arg-type]
 
 
 def stop_ws_server(join_timeout_sec: float = 2.0) -> None:

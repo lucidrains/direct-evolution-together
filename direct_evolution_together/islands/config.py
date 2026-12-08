@@ -38,20 +38,7 @@ VALID_SHARD_STRATEGIES = (
 
 # helpers
 
-def exists(val: Any) -> bool:
-    return val is not None
-
-
-def default(val: T | None, d: T) -> T:
-    return val if exists(val) else d
-
-
-def clamp(val: int | float, lo: int | float, hi: int | float) -> int | float:
-    return max(lo, min(hi, val))
-
-
-def compact_json(obj: object) -> str:
-    return json.dumps(obj, separators=(",", ":"))
+from direct_evolution_together._utils import clamp, compact_json, default, exists
 
 
 def try_int(val: object) -> int | None:

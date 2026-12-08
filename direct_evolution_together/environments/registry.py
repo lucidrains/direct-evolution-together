@@ -17,6 +17,7 @@ __all__ = [
     "clamp_pop_for_task",
     "default_elite_for_task",
     "default_pop_for_task",
+    "eval_seeds_for_generation",
     "extract_task_env_overrides",
     "get_lean_task_specs_payload",
     "get_nim_task_configs_payload",
@@ -61,6 +62,7 @@ def get_task_spec(task_id: str | None) -> TaskSpec:
         default_pop_size=env_cfg.default_pop_size,
         max_pop_size=env_cfg.effective_max_pop_size,
         default_min_votes=env_cfg.default_min_votes,
+        default_max_votes=env_cfg.default_max_votes,
         default_elite_frac=env_cfg.default_elite_frac,
         default_brood_size=env_cfg.default_brood_size,
         crowd_shard_threshold=env_cfg.crowd_shard_threshold,
@@ -157,3 +159,18 @@ def default_elite_for_task(task_id: str | None, fallback: float) -> float:
     spec = get_task_spec(task_id)
     raw = spec.default_elite_frac if spec.default_elite_frac is not None else fallback
     return max(0.0, min(0.5, float(raw)))
+
+
+def eval_seeds_for_generation(task_id: str | None, generation: int = 0) -> list[int]:
+    """Return canonical evaluation seeds for one task generation (rotating for stochastic tasks)."""
+    clean = normalize_task_id(task_id)
+    if clean == "lunarlander":
+        from .lunarlander import lunarlander_eval_seeds_for_generation
+
+        return list(lunarlander_eval_seeds_for_generation(generation))
+    if clean == "snake":
+        from .snake import snake_eval_seeds_for_generation
+
+        return list(snake_eval_seeds_for_generation(generation))
+    spec = get_task_spec(clean)
+    return list(spec.eval_seeds or (0, 1))

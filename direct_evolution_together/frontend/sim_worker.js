@@ -316,6 +316,7 @@ async function ensurePopuLoraBaseModel(taskId, genome, suppliedBaseModel = null)
     head_dim: Number(raw.head_dim ?? raw.headDim ?? 128),
     low_rank: Number(raw.low_rank ?? raw.lowRank ?? 8),
     lora_targets: raw.lora_targets || raw.loraTargets || [],
+    action_dist: String(raw.action_dist || "squashed_gaussian"),
     tensors: decodedTensors,
   };
   baseModelCache.set(cacheKey, parsed);
@@ -326,7 +327,7 @@ const mergedPopuLoraCache = new Map();
 
 function compilePopuLoraIndividual(baseModel, genome) {
   const fp = (genome && genome.hash) || genomeFingerprint(genome);
-  const cacheKey = `${baseModel.arch}:${fp}`;
+  const cacheKey = `${baseModel.arch}:${baseModel.action_dist || ""}:${fp}`;
   if (mergedPopuLoraCache.has(cacheKey)) return mergedPopuLoraCache.get(cacheKey);
 
   const r = Number(genome.low_rank ?? genome.lowRank ?? baseModel.low_rank ?? 8);
@@ -362,6 +363,7 @@ function compilePopuLoraIndividual(baseModel, genome) {
     const D = baseModel.head_dim;
     compiled = {
       arch: "weight_only_mlp",
+      action_dist: baseModel.action_dist || "squashed_gaussian",
       obs_dim: baseModel.obs_dim,
       action_dim: baseModel.action_dim,
       l0: mergeLinear("l0", H, baseModel.obs_dim + 1, false),
@@ -373,6 +375,7 @@ function compilePopuLoraIndividual(baseModel, genome) {
     const D = baseModel.head_dim;
     compiled = {
       arch: "mlp",
+      action_dist: baseModel.action_dist || "squashed_gaussian",
       obs_dim: baseModel.obs_dim,
       action_dim: baseModel.action_dim,
       enc0: mergeLinear("encoder.0", H, baseModel.obs_dim, true),
@@ -404,16 +407,6 @@ function compilePopuLoraIndividual(baseModel, genome) {
   return compiled;
 }
 
-function matVecLinear(layer, x, out, applyTanh) {
-  const { w, b, in_dim: inDim, out_dim: outDim } = layer;
-  for (let o = 0; o < outDim; o++) {
-    let acc = b ? b[o] : 0.0;
-    const row = o * inDim;
-    for (let i = 0; i < inDim; i++) acc += w[row + i] * x[i];
-    out[o] = applyTanh ? Math.tanh(acc) : acc;
-  }
-}
-
 function matVecLinearAct(layer, x, out, actKind) {
   const { w, b, in_dim: inDim, out_dim: outDim } = layer;
   for (let o = 0; o < outDim; o++) {
@@ -437,6 +430,7 @@ function createPopuLoraRunner(compiled) {
     x0[compiled.obs_dim] = 1.0;
     x1[compiled.l0.out_dim] = 1.0;
     x2[compiled.l1.out_dim] = 1.0;
+    const isDiscrete = compiled.action_dist === "categorical";
     return {
       reset() {},
       step(obs, recordActs = false) {
@@ -445,13 +439,13 @@ function createPopuLoraRunner(compiled) {
         x1.set(h0, 0);
         matVecLinearAct(compiled.l1, x1, h1, "relu");
         x2.set(h1, 0);
-        matVecLinearAct(compiled.head, x2, act, "tanh");
+        matVecLinearAct(compiled.head, x2, act, isDiscrete ? "linear" : "tanh");
         const acts = recordActs
           ? [
               Array.from(obs.slice ? obs.slice(0, 16) : Array.from(obs).slice(0, 16), (v) => Math.round(v * 1000) / 1000),
               Array.from(h0.subarray(0, 16), (v) => Math.round(v * 1000) / 1000),
               Array.from(h1.subarray(0, 16), (v) => Math.round(v * 1000) / 1000),
-              Array.from(act, (v) => Math.round(v * 1000) / 1000),
+              Array.from(act, (v) => Math.round((isDiscrete ? Math.tanh(v) : v) * 1000) / 1000),
             ]
           : null;
         return { action: act, activations: acts };
@@ -465,9 +459,9 @@ function createPopuLoraRunner(compiled) {
     return {
       reset() {},
       step(obs, recordActs = false) {
-        matVecLinear(compiled.enc0, obs, h0, true);
-        matVecLinear(compiled.enc2, h0, h1, true);
-        matVecLinear(compiled.head, h1, act, true);
+        matVecLinearAct(compiled.enc0, obs, h0, "tanh");
+        matVecLinearAct(compiled.enc2, h0, h1, "tanh");
+        matVecLinearAct(compiled.head, h1, act, "tanh");
         const acts = recordActs
           ? [
               Array.from(obs.subarray(0, 16), (v) => Math.round(v * 1000) / 1000),
@@ -495,18 +489,18 @@ function createPopuLoraRunner(compiled) {
       mem.set(compiled.initMem.subarray(0, H));
     },
     step(obs, recordActs = false) {
-      matVecLinear(compiled.enc0, obs, e0, true);
-      matVecLinear(compiled.enc2, e0, e1, true);
-      matVecLinear(compiled.ih, e1, gIh, false);
-      matVecLinear(compiled.hh, mem, gHh, false);
+      matVecLinearAct(compiled.enc0, obs, e0, "tanh");
+      matVecLinearAct(compiled.enc2, e0, e1, "tanh");
+      matVecLinearAct(compiled.ih, e1, gIh, "linear");
+      matVecLinearAct(compiled.hh, mem, gHh, "linear");
       for (let j = 0; j < H; j++) {
         const rGate = 1.0 / (1.0 + Math.exp(-(gIh[j] + gHh[j])));
         const zGate = 1.0 / (1.0 + Math.exp(-(gIh[H + j] + gHh[H + j])));
         const nCand = Math.tanh(gIh[2 * H + j] + rGate * gHh[2 * H + j]);
         mem[j] = (1.0 - zGate) * nCand + zGate * mem[j];
       }
-      matVecLinear(compiled.dec0, mem, d0, true);
-      matVecLinear(compiled.dec2, d0, act, true); // SquashedGaussian mean = tanh(raw_mean)
+      matVecLinearAct(compiled.dec0, mem, d0, "tanh");
+      matVecLinearAct(compiled.dec2, d0, act, "tanh"); // SquashedGaussian mean = tanh(raw_mean)
       const acts = recordActs
         ? [
             Array.from(obs.subarray(0, 16), (v) => Math.round(v * 1000) / 1000),
@@ -2083,9 +2077,40 @@ async function evaluateSo101(genome, seeds, baseModel = null, physicsBuf = null,
   };
 }
 
+async function compileTaskPolicyFn(taskId, genome, suppliedBaseModel, defaultSpec, includeActs, stepActs) {
+  if (genome && genome.kind === "populora") {
+    const baseModel = await ensurePopuLoraBaseModel(taskId, genome, suppliedBaseModel);
+    const compiled = compilePopuLoraIndividual(baseModel, genome);
+    const runner = createPopuLoraRunner(compiled);
+    runner.reset();
+    const obsDim = compiled.obs_dim;
+    const obsBuf = new Float32Array(obsDim);
+    return (obs) => {
+      for (let i = 0; i < obsDim; i++) obsBuf[i] = obs[i];
+      const out = runner.step(obsBuf, includeActs);
+      if (includeActs && out.activations) stepActs.push(out.activations);
+      return out.action;
+    };
+  }
+  const spec = taskSpecs[taskId] || defaultSpec;
+  const dims = [
+    spec.obs_dim || defaultSpec.obs_dim,
+    ...(spec.hidden_dims || defaultSpec.hidden_dims),
+    spec.action_dim || defaultSpec.action_dim,
+  ];
+  const layerCoords =
+    Array.isArray(spec.layer_coords) && spec.layer_coords.length
+      ? spec.layer_coords
+      : (defaultSpec.layer_coords || null);
+  const decoded = decodeHyperNeat(genome, dims, layerCoords);
+  return (obs) => {
+    const { action, activations } = forwardPolicy(decoded, obs, includeActs);
+    if (includeActs) stepActs.push(activations);
+    return action;
+  };
+}
+
 // --- Faithful Gymnasium LunarLander-v3 (Box2D via planck.js + PopuLoRA WeightOnlyMLP) ---
-const LL_SOLVED_RETURN = 200.0;
-const LL_TIER_MID_RETURN = 80.0;
 const LL_DEFAULT_IN_COORDS = [-0.60, -0.10, -0.35, 0.10, 0.35, 0.60, -0.85, 0.85];
 const LL_DEFAULT_OUT_COORDS = [-0.45, 0.45];
 
@@ -2111,39 +2136,14 @@ async function lunarlanderRollout(
 ) {
   ensureLunarPlanck();
   const stepActs = includeActs ? [] : null;
-  let policyFn;
-
-  if (genome && genome.kind === "populora") {
-    const baseModel = await ensurePopuLoraBaseModel("lunarlander", genome, suppliedBaseModel);
-    const compiled = compilePopuLoraIndividual(baseModel, genome);
-    const runner = createPopuLoraRunner(compiled);
-    runner.reset();
-    const obsBuf = new Float32Array(8);
-    policyFn = (obs) => {
-      for (let i = 0; i < 8; i++) obsBuf[i] = obs[i];
-      const out = runner.step(obsBuf, includeActs);
-      if (includeActs && out.activations) stepActs.push(out.activations);
-      return out.action;
-    };
-  } else {
-    const spec = taskSpecs.lunarlander || {
-      obs_dim: 8,
-      hidden_dims: [12],
-      action_dim: 2,
-      layer_coords: [LL_DEFAULT_IN_COORDS, null, LL_DEFAULT_OUT_COORDS],
-    };
-    const dims = [spec.obs_dim || 8, ...(spec.hidden_dims || [12]), spec.action_dim || 2];
-    const layerCoords =
-      Array.isArray(spec.layer_coords) && spec.layer_coords.length
-        ? spec.layer_coords
-        : [LL_DEFAULT_IN_COORDS, null, LL_DEFAULT_OUT_COORDS];
-    const decoded = decodeHyperNeat(genome, dims, layerCoords);
-    policyFn = (obs) => {
-      const { action, activations } = forwardPolicy(decoded, obs, includeActs);
-      if (includeActs) stepActs.push(activations);
-      return action;
-    };
-  }
+  const policyFn = await compileTaskPolicyFn(
+    "lunarlander",
+    genome,
+    suppliedBaseModel,
+    { obs_dim: 8, hidden_dims: [12], action_dim: 2, layer_coords: [LL_DEFAULT_IN_COORDS, null, LL_DEFAULT_OUT_COORDS] },
+    includeActs,
+    stepActs
+  );
 
   const ro = self.DetLunarRenderer.lunarlanderRolloutPlanck(policyFn, {
     seed,
@@ -2199,8 +2199,10 @@ async function evaluateLunarLander(genome, seeds, suppliedBaseModel = null, envP
   const clampedMin = minRet === Infinity ? 0.0 : Math.round(minRet * 10) / 10;
   const clampedMax = maxRet === -Infinity ? 0.0 : Math.round(maxRet * 10) / 10;
   const meanSteps = Math.round((sumSteps / n) * 10) / 10;
-  const solved = meanRet >= LL_SOLVED_RETURN && landedCount >= Math.max(1, Math.floor((n * 2) / 3));
-  const tier = solved ? "solved" : (meanRet >= LL_TIER_MID_RETURN || landedCount >= 1 ? "mid" : "");
+  const solvedRet = self.DetLunarRenderer?.SOLVED_RETURN ?? 200.0;
+  const midRet = self.DetLunarRenderer?.TIER_MID_RETURN ?? 80.0;
+  const solved = meanRet >= solvedRet && landedCount >= Math.max(1, Math.floor((n * 2) / 3));
+  const tier = solved ? "solved" : (meanRet >= midRet || landedCount >= 1 ? "mid" : "");
   const disp = `${meanRet >= 0 ? "+" : ""}${Math.round(meanRet)}`;
 
   return {
@@ -2221,6 +2223,139 @@ async function evaluateLunarLander(genome, seeds, suppliedBaseModel = null, envP
       badge_text: `${disp} \u00b7 ${landedCount}/${n}`,
       tier,
       secondary_text: `mean ${meanRet >= 0 ? "+" : ""}${meanRet.toFixed(1)} (min ${clampedMin >= 0 ? "+" : ""}${clampedMin.toFixed(1)}) \u00b7 ${landedCount}/${n} landed (${onPadCount} on pad) \u00b7 ${Math.round(meanSteps)} steps`,
+    },
+    traj_sample: primaryRollout ? primaryRollout.traj_sample : null,
+    primary_rollout: primaryRollout,
+  };
+}
+
+// --- 4x4 Grid Snake (ported from ~/dl/neat/train_snake.py + PopuLoRA WeightOnlyMLP) ---
+let snakeRendererLoaded = false;
+
+function ensureSnakeRenderer() {
+  if (snakeRendererLoaded && self.DetSnakeRenderer) return;
+  const srUrl = new URL(`${basePath}/assets/snake_renderer.js`, self.location.href).href;
+  importScripts(srUrl);
+  snakeRendererLoaded = true;
+}
+
+async function snakeRollout(
+  genome,
+  seed = 0,
+  maxSteps = null,
+  nudge = null,
+  includeActs = false,
+  captureFrames = true,
+  suppliedBaseModel = null,
+  envParams = null
+) {
+  ensureSnakeRenderer();
+  const stepActs = includeActs ? [] : null;
+  const policyFn = await compileTaskPolicyFn(
+    "snake",
+    genome,
+    suppliedBaseModel,
+    { obs_dim: 52, hidden_dims: [12], action_dim: 4, layer_coords: null },
+    includeActs,
+    stepActs
+  );
+
+  const ro = self.DetSnakeRenderer.snakeRolloutSim(policyFn, {
+    seed,
+    maxSteps,
+    nudge,
+    captureFrames,
+    poseStride: 1,
+    envParams,
+  });
+  if (includeActs) ro.stepActivations = stepActs;
+  return ro;
+}
+
+async function evaluateSnake(genome, seeds, suppliedBaseModel = null, envParams = null, respectSharedSeed = true) {
+  ensureSnakeRenderer();
+  const spec = taskSpecs.snake || { max_steps: 40, eval_seeds: [0, 1, 2, 3] };
+  const baseSeeds = Array.isArray(seeds) && seeds.length ? seeds : (spec.eval_seeds || [0, 1, 2, 3]);
+  const effSeeds = self.DetSnakeRenderer && self.DetSnakeRenderer.snakeEvalSeedsForGenome
+    ? self.DetSnakeRenderer.snakeEvalSeedsForGenome(baseSeeds, genome, envParams, respectSharedSeed)
+    : baseSeeds;
+  const rets = [];
+  const applesList = [];
+  let sumRet = 0.0;
+  let minRet = Infinity;
+  let maxRet = -Infinity;
+  let sumApples = 0;
+  let maxApples = 0;
+  let sumSteps = 0;
+  let wonCount = 0;
+  let crashedCount = 0;
+  let primaryRollout = null;
+
+  for (let i = 0; i < effSeeds.length; i++) {
+    const ro = await snakeRollout(
+      genome,
+      effSeeds[i],
+      null,
+      null,
+      false,
+      i === 0,
+      suppliedBaseModel,
+      envParams
+    );
+    if (i === 0) primaryRollout = ro;
+    rets.push(Math.round(ro.return * 100) / 100);
+    applesList.push(ro.apples);
+    sumRet += ro.return;
+    if (ro.return < minRet) minRet = ro.return;
+    if (ro.return > maxRet) maxRet = ro.return;
+    sumApples += ro.apples;
+    if (ro.apples > maxApples) maxApples = ro.apples;
+    sumSteps += ro.steps;
+    if (ro.won) wonCount += 1;
+    if (ro.crashed) crashedCount += 1;
+  }
+
+  const n = Math.max(1, effSeeds.length);
+  const meanRet = Math.round((sumRet / n) * 100) / 100;
+  const clampedMin = minRet === Infinity ? 0.0 : Math.round(minRet * 100) / 100;
+  const clampedMax = maxRet === -Infinity ? 0.0 : Math.round(maxRet * 100) / 100;
+  const meanApples = Math.round((sumApples / n) * 10) / 10;
+  const meanSteps = Math.round((sumSteps / n) * 10) / 10;
+  const maxHorizon = primaryRollout ? primaryRollout.max_steps : (spec.max_steps || 40);
+  const solvedApples = self.DetSnakeRenderer?.SOLVED_APPLES ?? 8.0;
+  const solvedRet = self.DetSnakeRenderer?.SOLVED_RETURN ?? 7.0;
+  const midApples = self.DetSnakeRenderer?.TIER_MID_APPLES ?? 2.0;
+  const midRet = self.DetSnakeRenderer?.TIER_MID_RETURN ?? 0.5;
+  const solved =
+    (meanApples >= solvedApples && meanRet >= solvedRet) ||
+    wonCount >= Math.max(1, Math.floor(n / 2));
+  const tier = solved
+    ? "solved"
+    : (meanApples >= midApples || meanRet >= midRet ? "mid" : "");
+  const cleanRet = Math.abs(meanRet) < 1e-9 ? 0.0 : meanRet;
+  const disp = `${cleanRet >= 0 ? "+" : ""}${cleanRet.toFixed(1)}`;
+  const applesTxt = meanApples.toFixed(1);
+
+  return {
+    summary: {
+      task: "snake",
+      seeds: effSeeds,
+      returns_per_seed: rets,
+      apples_per_seed: applesList,
+      return: meanRet,
+      min_return: clampedMin,
+      max_return: clampedMax,
+      mean_apples: meanApples,
+      max_apples: maxApples,
+      mean_steps: meanSteps,
+      won_count: wonCount,
+      crashed_count: crashedCount,
+      solved,
+      primary_value: meanRet,
+      primary_display: `${disp} (${applesTxt} apples)`,
+      badge_text: `${disp} \u00b7 ${applesTxt}a`,
+      tier,
+      secondary_text: `mean ${cleanRet >= 0 ? "+" : ""}${cleanRet.toFixed(2)} \u00b7 ${applesTxt} apples (max ${maxApples}) \u00b7 ${Math.round(meanSteps)}/${maxHorizon} steps`,
     },
     traj_sample: primaryRollout ? primaryRollout.traj_sample : null,
     primary_rollout: primaryRollout,
@@ -2701,6 +2836,22 @@ const SIM_TASK_HANDLERS = {
         msg.env_params || null
       ),
   },
+  snake: {
+    wasm: false,
+    evaluate: (g, seeds, baseModel, _physBuf, envParams, respectSharedSeed = true) =>
+      evaluateSnake(g, seeds, baseModel || null, envParams || null, respectSharedSeed !== false),
+    rollout: (msg) =>
+      snakeRollout(
+        msg.genome,
+        msg.seed,
+        msg.max_steps || null,
+        msg.nudge || null,
+        Boolean(msg.includeActivations),
+        true,
+        msg.baseModel || null,
+        msg.env_params || null
+      ),
+  },
 };
 
 function getSimHandler(taskId) {
@@ -2742,12 +2893,12 @@ self.addEventListener("message", async (event) => {
     }
 
     if (type === "evalBatch") {
-      const { taskId, genomes, seeds, baseModel, physicsBuffer, env_params: envParams } = msg;
+      const { taskId, genomes, seeds, baseModel, physicsBuffer, env_params: envParams, respect_shared_seed: respectSharedSeed } = msg;
       const handler = getSimHandler(taskId);
       const items = [];
       for (let i = 0; i < genomes.length; i++) {
         const g = genomes[i];
-        const ev = await handler.evaluate(g, seeds, baseModel || null, physicsBuffer || null, envParams || null);
+        const ev = await handler.evaluate(g, seeds, baseModel || null, physicsBuffer || null, envParams || null, respectSharedSeed !== false);
         items.push({
           index: i,
           fp: genomeFingerprint(g),
@@ -2779,8 +2930,8 @@ self.addEventListener("message", async (event) => {
     }
 
     if (type === "evalSummary") {
-      const { taskId, genome, seeds, baseModel, physicsBuffer, env_params: envParams } = msg;
-      const ev = await getSimHandler(taskId).evaluate(genome, seeds, baseModel || null, physicsBuffer || null, envParams || null);
+      const { taskId, genome, seeds, baseModel, physicsBuffer, env_params: envParams, respect_shared_seed: respectSharedSeed } = msg;
+      const ev = await getSimHandler(taskId).evaluate(genome, seeds, baseModel || null, physicsBuffer || null, envParams || null, respectSharedSeed !== false);
       self.postMessage({
         reqId,
         ok: true,

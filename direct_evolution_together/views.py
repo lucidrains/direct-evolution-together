@@ -33,6 +33,12 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
 
 from direct_evolution_together import mummy_ws, ws_bridge
+from direct_evolution_together._utils import (
+    compact_json,
+    parse_bool,
+    safe_clamped_float,
+    safe_clamped_int,
+)
 from direct_evolution_together.config import get_config
 from direct_evolution_together.crowd_trust import (
     MAX_SHARD_CLAIM_BATCH,
@@ -57,6 +63,7 @@ from direct_evolution_together.cppn import (
     create_seeded_population,
     ensure_genome_uuid,
     genome_content_hash,
+    iter_zip_pt_members,
     normalize_short_uuid,
     parse_uploaded_strain_bytes,
     save_cppn_bytes,
@@ -69,13 +76,13 @@ from direct_evolution_together.environments import (
     build_worker_script,
     create_task_population,
     default_elite_for_task,
+    eval_seeds_for_generation,
     evaluate_control_batch,
     extract_task_env_overrides,
     get_lean_task_specs_payload,
     get_scene_manifest,
     get_task_spec,
     get_task_specs_payload,
-    lunarlander_eval_seeds_for_generation,
     normalize_task_id,
     render_task_media,
     rollout_control_episode,
@@ -223,12 +230,7 @@ def index(
     raw_query_overrides = extract_task_env_overrides(initial_task, request.GET)
     initial_env_params = sanitize_task_env_params(initial_task, raw_query_overrides) if raw_query_overrides else {}
     task_spec = get_task_spec(initial_task)
-    default_pop = (
-        min(settings.POPULATION_SIZE, task_spec.default_pop_size)
-        if task_spec.kind == "control"
-        else settings.POPULATION_SIZE
-    )
-    default_min_votes = task_spec.default_min_votes or settings.MIN_VOTES
+    default_pop, default_min_votes, default_max_votes, default_brood = _resolve_task_room_defaults(task_spec)
     raw_min_votes = request.GET.get("min_votes", "").strip()
     initial_min_votes_explicit = bool(raw_min_votes) or task_spec.default_min_votes > 0
     default_elite = default_elite_for_task(initial_task, settings.ELITE_FRAC)
@@ -238,7 +240,7 @@ def index(
     )
     initial_min_votes = _parse_clamped_int_param(raw_min_votes, default_min_votes, 1, 1024)
     initial_max_votes = _parse_clamped_int_param(
-        request.GET.get("max_votes"), settings.MAX_VOTES_PER_USER, 1, 256
+        request.GET.get("max_votes"), default_max_votes, 1, 256
     )
     initial_mut_sigma = _parse_clamped_float_param(
         request.GET.get("sigma"), settings.MUTATION_SIGMA, 0.05, 1.0
@@ -249,7 +251,6 @@ def index(
     initial_crossover_rate = _parse_clamped_float_param(
         request.GET.get("crossover"), settings.CROSSOVER_RATE, 0.0, 1.0
     )
-    default_brood = task_spec.default_brood_size if task_spec.default_brood_size > 1 else settings.BROOD_SIZE
     initial_brood_size = _parse_clamped_int_param(
         request.GET.get("brood_size"), default_brood, 1, 8
     )
@@ -446,20 +447,68 @@ def _truncate_utf8(text: str, max_bytes: int = 32) -> str:
     return encoded[:max_bytes].decode("utf-8", errors="ignore").strip()
 
 
+def _resolve_task_room_defaults(task_spec) -> tuple[int, int, int, int]:
+    """Return `(default_pop, default_min_votes, default_max_votes, default_brood)` for a task."""
+    if task_spec.kind == "control":
+        default_pop = (
+            min(int(settings.POPULATION_SIZE), task_spec.default_pop_size)
+            if settings.POPULATION_SIZE_OVERRIDE
+            else task_spec.default_pop_size
+        )
+    else:
+        default_pop = int(settings.POPULATION_SIZE)
+    default_min_votes = task_spec.default_min_votes or settings.MIN_VOTES
+    default_max_votes = (
+        int(task_spec.default_max_votes)
+        if task_spec.default_max_votes is not None
+        else settings.MAX_VOTES_PER_USER
+    )
+    default_brood = task_spec.default_brood_size if task_spec.default_brood_size > 1 else settings.BROOD_SIZE
+    return default_pop, default_min_votes, default_max_votes, default_brood
+
+
+def _parse_json_body(
+    request: HttpRequest,
+    *,
+    check_size: bool = False,
+    allow_empty: bool = False,
+    include_ok: bool = True,
+    invalid_type_error: str = "Invalid JSON payload.",
+) -> tuple[dict | None, JsonResponse | None]:
+    """Parse a JSON object HTTP body, returning `(payload, None)` or `(None, error_response)`."""
+    def _err(msg: str, status: int) -> JsonResponse:
+        return JsonResponse({"ok": False, "error": msg} if include_ok else {"error": msg}, status=status)
+
+    if check_size and (size_err := _check_request_content_length(request)):
+        return None, _err(size_err, 413)
+    try:
+        raw_body = request.body.decode("utf-8")
+    except RequestDataTooBig:
+        return None, _err(_too_large_error(), 413)
+    except UnicodeDecodeError:
+        return None, _err("Invalid JSON.", 400)
+    if not raw_body.strip():
+        return ({}, None) if allow_empty else (None, _err("Invalid JSON.", 400))
+    try:
+        payload = json.loads(raw_body)
+    except json.JSONDecodeError:
+        return None, _err("Invalid JSON.", 400)
+    if not isinstance(payload, dict):
+        return None, _err(invalid_type_error, 400)
+    return payload, None
+
+
 def _parse_clamped_float_param(raw: object, fallback: float, lo: float, hi: float) -> float:
     if raw is None or str(raw).strip() == "":
         return float(fallback)
-    try:
-        return max(lo, min(hi, float(raw)))
-    except (TypeError, ValueError):
-        return float(fallback)
+    return safe_clamped_float(raw, float(fallback), lo, hi)
 
 
 def _parse_clamped_int_param(raw: object, fallback: int, lo: int, hi: int) -> int:
     if raw is None or str(raw).strip() == "":
         return int(fallback)
     try:
-        return max(lo, min(hi, int(raw)))
+        return int(max(lo, min(hi, int(raw))))
     except (TypeError, ValueError):
         return int(fallback)
 
@@ -561,51 +610,23 @@ def _extract_uploaded_populora_strains(
         bytes_remaining -= len(raw_bytes)
 
         if filename.lower().endswith(".zip"):
-            try:
-                with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-                    pt_members = []
-                    for m in zf.infolist():
-                        if m.is_dir():
-                            continue
-                        norm = m.filename.replace("\\", "/")
-                        parts = [p for p in norm.split("/") if p]
-                        if (
-                            not parts
-                            or ".." in parts
-                            or parts[0] == "__MACOSX"
-                            or parts[-1].startswith("._")
-                            or not norm.lower().endswith(".pt")
-                        ):
-                            continue
-                        pt_members.append(m)
-                    if not pt_members:
-                        raise ValueError(f"{filename}: No .pt checkpoint found inside zip archive.")
-                    for info in pt_members[:remaining_slots]:
-                        if info.file_size > MAX_POPULORA_CHECKPOINT_BYTES:
-                            raise ValueError(f"{info.filename}: Checkpoint inside zip exceeds size limit.")
-                        with zf.open(info, "r") as zfh:
-                            pt_b = zfh.read(MAX_POPULORA_CHECKPOINT_BYTES + 1)
-                        if len(pt_b) > MAX_POPULORA_CHECKPOINT_BYTES:
-                            raise ValueError(f"{info.filename}: Checkpoint inside zip exceeds size limit.")
-                        genome = load_populora_checkpoint_bytes(
-                            pt_b,
-                            policy_spec,
-                            task_id=task_id,
-                            source_name=info.filename,
-                            assign_id=False,
-                        )
-                        stem = PurePosixPath(info.filename).stem or "populora_seed"
-                        strains.append((stem[:48], genome, pt_b))
-                        remaining_slots -= 1
-            except zipfile.BadZipFile as exc:
-                raise ValueError(f"{filename}: Invalid zip archive.") from exc
+            members = iter_zip_pt_members(
+                filename,
+                raw_bytes,
+                max_strains=remaining_slots,
+                max_archive_bytes=max_total,
+                max_member_bytes=MAX_POPULORA_CHECKPOINT_BYTES,
+                max_uncompressed_bytes=max_total,
+            )
+            for label, member_name, pt_b in members[:remaining_slots]:
+                genome = load_populora_checkpoint_bytes(
+                    pt_b, policy_spec, task_id=task_id, source_name=member_name, assign_id=False
+                )
+                strains.append((label[:48] or "populora_seed", genome, pt_b))
+                remaining_slots -= 1
         else:
             genome = load_populora_checkpoint_bytes(
-                raw_bytes,
-                policy_spec,
-                task_id=task_id,
-                source_name=filename,
-                assign_id=False,
+                raw_bytes, policy_spec, task_id=task_id, source_name=filename, assign_id=False
             )
             stem = PurePosixPath(filename).stem or "populora_seed"
             strains.append((stem[:48], genome, raw_bytes))
@@ -674,16 +695,12 @@ def api_create_room(request: HttpRequest) -> JsonResponse:
         if err:
             return JsonResponse({"error": err[1]}, status=err[0])
     else:
-        if size_err := _check_request_content_length(request):
-            return JsonResponse({"error": size_err}, status=413)
-        try:
-            payload = json.loads(request.body.decode("utf-8"))
-        except RequestDataTooBig:
-            return JsonResponse({"error": _too_large_error()}, status=413)
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return JsonResponse({"error": "Invalid JSON."}, status=400)
-        if not isinstance(payload, dict):
-            return JsonResponse({"error": "Invalid room payload."}, status=400)
+        payload, json_err = _parse_json_body(
+            request, check_size=True, include_ok=False, invalid_type_error="Invalid room payload."
+        )
+        if json_err is not None:
+            return json_err
+        assert payload is not None
         uploaded_files = []
 
     name = str(payload.get("name") or "").strip()[:64]
@@ -693,36 +710,20 @@ def api_create_room(request: HttpRequest) -> JsonResponse:
     if not name:
         return JsonResponse({"error": "Room name is required."}, status=400)
 
+    default_pop, _, default_max_votes, default_brood = _resolve_task_room_defaults(task_spec)
     raw_pop = payload.get("population_size")
     if raw_pop is not None and str(raw_pop).strip() != "":
         try:
             pop_size = int(str(raw_pop).strip())
         except ValueError:
-            return JsonResponse(
-                {
-                    "error": (
-                        f"Population size must be an integer between "
-                        f"{MIN_POPULATION_SIZE} and {task_spec.max_pop_size}."
-                    )
-                },
-                status=400,
-            )
+            pop_size = -1
         if not (MIN_POPULATION_SIZE <= pop_size <= task_spec.max_pop_size):
             return JsonResponse(
-                {
-                    "error": (
-                        f"Population size must be between "
-                        f"{MIN_POPULATION_SIZE} and {task_spec.max_pop_size}."
-                    )
-                },
+                {"error": f"Population size must be between {MIN_POPULATION_SIZE} and {task_spec.max_pop_size}."},
                 status=400,
             )
     else:
-        pop_size = (
-            min(int(settings.POPULATION_SIZE), task_spec.default_pop_size)
-            if task_spec.kind == "control"
-            else int(settings.POPULATION_SIZE)
-        )
+        pop_size = default_pop
 
     raw_env_override = extract_task_env_overrides(task, payload)
     clean_env_params = sanitize_task_env_params(task, raw_env_override or None)
@@ -732,7 +733,6 @@ def api_create_room(request: HttpRequest) -> JsonResponse:
     seeded_meta: dict | None = None
 
     raw_brood = payload.get("brood_size")
-    default_brood = task_spec.default_brood_size if task_spec.default_brood_size > 1 else settings.BROOD_SIZE
     brood_size_val = (
         _parse_clamped_int_param(raw_brood, default_brood, 1, 8)
         if (raw_brood is not None and str(raw_brood).strip() != "")
@@ -744,50 +744,30 @@ def api_create_room(request: HttpRequest) -> JsonResponse:
 
     if uploaded_files or task != "image" or brood_size_val > 1 or island_cfg.enabled:
         if uploaded_files:
-            if task_spec.genome_kind == "populora" and task_spec.policy_spec is not None:
-                try:
-                    seed_genomes = [
-                        genome
-                        for _, genome, _ in _extract_uploaded_populora_strains(
-                            uploaded_files, task, task_spec.policy_spec, task_spec.max_pop_size
-                        )
-                    ]
-                except ValueError as exc:
-                    return JsonResponse({"error": str(exc)}, status=400)
-                if len(seed_genomes) > pop_size:
-                    return JsonResponse(
-                        {"error": f"Uploaded strains ({len(seed_genomes)}) cannot exceed total population size ({pop_size})."},
-                        status=400,
-                    )
-                genomes = create_populora_population(
-                    task, task_spec.policy_spec, pop_size=pop_size, seed_genomes=seed_genomes
+            is_populora = task_spec.genome_kind == "populora" and task_spec.policy_spec is not None
+            try:
+                extracted = (
+                    _extract_uploaded_populora_strains(uploaded_files, task, task_spec.policy_spec, task_spec.max_pop_size)
+                    if is_populora
+                    else _extract_uploaded_strains(uploaded_files, task_spec.max_pop_size)
                 )
-                seeded_count = len(seed_genomes)
-            else:
-                try:
-                    seed_genomes = [
-                        genome
-                        for _, genome, _ in _extract_uploaded_strains(uploaded_files, task_spec.max_pop_size)
-                    ]
-                except ValueError as exc:
-                    return JsonResponse({"error": str(exc)}, status=400)
-
-                if len(seed_genomes) > pop_size:
-                    return JsonResponse(
-                        {
-                            "error": (
-                                f"Uploaded strains ({len(seed_genomes)}) cannot exceed "
-                                f"total population size ({pop_size})."
-                            )
-                        },
-                        status=400,
-                    )
-
-                try:
-                    genomes = create_seeded_population(seed_genomes, pop_size=pop_size)
-                except ValueError as exc:
-                    return JsonResponse({"error": str(exc)}, status=400)
-                seeded_count = len(seed_genomes)
+                seed_genomes = [g for _, g, _ in extracted]
+            except ValueError as exc:
+                return JsonResponse({"error": str(exc)}, status=400)
+            if len(seed_genomes) > pop_size:
+                return JsonResponse(
+                    {"error": f"Uploaded strains ({len(seed_genomes)}) cannot exceed total population size ({pop_size})."},
+                    status=400,
+                )
+            try:
+                genomes = (
+                    create_populora_population(task, task_spec.policy_spec, pop_size=pop_size, seed_genomes=seed_genomes)  # type: ignore[arg-type]
+                    if is_populora
+                    else create_seeded_population(seed_genomes, pop_size=pop_size)
+                )
+            except ValueError as exc:
+                return JsonResponse({"error": str(exc)}, status=400)
+            seeded_count = len(seed_genomes)
         else:
             # For archipelagos without uploaded strains, Island 0 is generated lazily with room-derived seed below
             genomes = [] if island_cfg.enabled else create_task_population(task, pop_size)
@@ -801,7 +781,7 @@ def api_create_room(request: HttpRequest) -> JsonResponse:
             else task_spec.default_min_votes
         )
         max_votes_val = _parse_clamped_int_param(
-            payload.get("max_votes_per_user"), settings.MAX_VOTES_PER_USER, 1, 256
+            payload.get("max_votes_per_user"), default_max_votes, 1, 256
         )
         scaled = env_policy.constrain_room_scale(
             pop_size,
@@ -827,7 +807,7 @@ def api_create_room(request: HttpRequest) -> JsonResponse:
             "island_config": island_cfg,
         }
 
-    enable_worker = task == "external" or str(payload.get("enable_worker") or "").lower() in ("1", "true", "yes")
+    enable_worker = task == "external" or parse_bool(payload.get("enable_worker"), fallback=False)
     raw_worker_token = secrets.token_urlsafe(24) if enable_worker else ""
     worker_token_hash = hashlib.sha256(raw_worker_token.encode("utf-8")).hexdigest() if raw_worker_token else ""
 
@@ -1007,12 +987,10 @@ _ALLOWED_MEDIA_SUFFIXES = {".mp4", ".webm", ".png", ".webp", ".jpg", ".jpeg", ".
 @require_POST
 def api_render_video(request: HttpRequest) -> JsonResponse:
     """Render and cache a control rollout video + poster PNG lazily on demand."""
-    try:
-        payload = json.loads(request.body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return JsonResponse({"ok": False, "error": "Invalid JSON."}, status=400)
-    if not isinstance(payload, dict):
-        return JsonResponse({"ok": False, "error": "Invalid render payload."}, status=400)
+    payload, err = _parse_json_body(request, invalid_type_error="Invalid render payload.")
+    if err is not None:
+        return err
+    assert payload is not None
 
     task = normalize_task_id(str(payload.get("task") or "cartpole"))
     spec = get_task_spec(task)
@@ -1051,12 +1029,10 @@ def api_render_video(request: HttpRequest) -> JsonResponse:
 @require_POST
 def api_sim_eval_batch(request: HttpRequest) -> JsonResponse:
     """Run (or return LRU-cached) server-side evaluations + primary pose trajectories."""
-    try:
-        payload = json.loads(request.body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return JsonResponse({"ok": False, "error": "Invalid JSON."}, status=400)
-    if not isinstance(payload, dict):
-        return JsonResponse({"ok": False, "error": "Invalid simulation payload."}, status=400)
+    payload, err = _parse_json_body(request, invalid_type_error="Invalid simulation payload.")
+    if err is not None:
+        return err
+    assert payload is not None
 
     task = normalize_task_id(str(payload.get("task") or ""))
     if task not in TASK_ADAPTERS:
@@ -1088,11 +1064,16 @@ def api_sim_eval_batch(request: HttpRequest) -> JsonResponse:
             return JsonResponse({"ok": False, "error": "Invalid seed list."}, status=400)
 
     include_rollout = bool(payload.get("include_rollout", True))
+    raw_env_params = payload.get("env_params")
+    env_params = sanitize_task_env_params(task, raw_env_params) if isinstance(raw_env_params, dict) else None
+    respect_shared_seed = bool(payload.get("respect_shared_seed", True))
     items = evaluate_control_batch(
         task,
         genomes,
         seeds=seeds,
         include_primary_rollout=include_rollout,
+        env_params=env_params,
+        respect_shared_seed=respect_shared_seed,
     )
     return JsonResponse({"ok": True, "engine": "server", "task": task, "items": items})
 
@@ -1100,12 +1081,10 @@ def api_sim_eval_batch(request: HttpRequest) -> JsonResponse:
 @require_POST
 def api_sim_rollout(request: HttpRequest) -> JsonResponse:
     """Run (or retrieve cached) single episode rollout for server-mode fullscreen playback."""
-    try:
-        payload = json.loads(request.body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return JsonResponse({"ok": False, "error": "Invalid JSON."}, status=400)
-    if not isinstance(payload, dict):
-        return JsonResponse({"ok": False, "error": "Invalid rollout payload."}, status=400)
+    payload, err = _parse_json_body(request, invalid_type_error="Invalid rollout payload.")
+    if err is not None:
+        return err
+    assert payload is not None
 
     task = normalize_task_id(str(payload.get("task") or ""))
     if task not in TASK_ADAPTERS:
@@ -1121,10 +1100,12 @@ def api_sim_rollout(request: HttpRequest) -> JsonResponse:
         return JsonResponse({"ok": False, "error": str(exc)}, status=400)
 
     raw_nudge = str(payload.get("nudge") or "").strip().lower()
-    nudge = raw_nudge if raw_nudge in ("left", "right", "up", "back", "fwd", "hop") else None
+    nudge = raw_nudge if raw_nudge in ("left", "right", "up", "back", "fwd", "hop", "apple") else None
     raw_steps = payload.get("max_steps")
     max_steps = int(raw_steps) if isinstance(raw_steps, int) else None
     include_geoms = bool(payload.get("include_geoms", True))
+    raw_env_params = payload.get("env_params")
+    env_params = sanitize_task_env_params(task, raw_env_params) if isinstance(raw_env_params, dict) else None
 
     rollout = rollout_control_episode(
         task,
@@ -1133,6 +1114,7 @@ def api_sim_rollout(request: HttpRequest) -> JsonResponse:
         max_steps=max_steps,
         nudge=nudge,
         include_geoms=include_geoms,
+        env_params=env_params,
     )
     return JsonResponse({"ok": True, "engine": "server", "task": task, "rollout": rollout})
 
@@ -1239,26 +1221,43 @@ def _ensure_island_hot(room: str, goal: str, island_id: int, *, timeout_sec: flo
     return bool(mummy_ws.request_island_load(room, goal, int(island_id)))
 
 
+def _ws_internal_json(
+    method: str,
+    path: str,
+    payload: dict | None = None,
+    *,
+    timeout: float = 5.0,
+) -> dict | None:
+    """Call Mummy's localhost internal admin HTTP API and decode JSON on HTTP 200."""
+    configured = _configured_admin_password()
+    if not configured:
+        return None
+    status, text = _ws_internal_request(method, path, configured, payload, timeout=timeout)
+    if status != 200 or not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _resolve_crowd_island(room: str, goal: str, raw_island: object) -> int:
     req = _parse_optional_island_id(raw_island)
     if ws_bridge.is_running():
         chosen = int(mummy_ws.pick_crowd_work_island(room, goal, -1 if req is None else req))
         _ensure_island_hot(room, goal, chosen)
         return chosen
-    configured = _configured_admin_password()
-    if configured:
-        status, text = _ws_internal_request(
-            "POST",
-            "/internal/pick-crowd-island",
-            configured,
-            {"room": room, "goal": goal, "island_id": -1 if req is None else req},
-            timeout=2.0,
-        )
-        if status == 200 and text:
-            try:
-                return max(0, int(json.loads(text).get("island_id", 0)))
-            except Exception:
-                pass
+    if data := _ws_internal_json(
+        "POST",
+        "/internal/pick-crowd-island",
+        {"room": room, "goal": goal, "island_id": -1 if req is None else req},
+        timeout=2.0,
+    ):
+        try:
+            return max(0, int(data.get("island_id", 0)))
+        except (TypeError, ValueError):
+            pass
     return 0 if req is None else req
 
 
@@ -1460,20 +1459,14 @@ def _get_live_room_peer_count(
                 return cnt
         cnt = int(mummy_ws.get_room_peer_count(room))
         return cnt if cnt >= 1 else None
-    configured = _configured_admin_password()
-    if configured:
-        status, text = _ws_internal_request(
-            "GET",
-            f"/internal/room-peers/{urllib.parse.quote(room, safe='')}",
-            configured,
-            timeout=timeout_sec,
-        )
-        if status == 200 and text:
-            try:
-                cnt = int(json.loads(text).get("peers", 0))
-                return cnt if cnt >= 1 else None
-            except Exception:
-                pass
+    if data := _ws_internal_json(
+        "GET", f"/internal/room-peers/{urllib.parse.quote(room, safe='')}", timeout=timeout_sec
+    ):
+        try:
+            cnt = int(data.get("peers", 0))
+            return cnt if cnt >= 1 else None
+        except (TypeError, ValueError):
+            pass
     return None
 
 
@@ -1491,26 +1484,19 @@ def _notify_goal_sim_progress(
         return str(
             mummy_ws.notify_island_sim_progress(room, goal_name, eff_iid, int(generation), int(verified_count))
         )
-    configured = _configured_admin_password()
-    if configured:
-        status, text = _ws_internal_request(
-            "POST",
-            "/internal/sim-progress",
-            configured,
-            {
-                "room": room,
-                "goal": goal_name,
-                "island_id": eff_iid,
-                "generation": int(generation),
-                "verified_count": int(verified_count),
-            },
-            timeout=timeout_sec,
-        )
-        if status == 200 and text:
-            try:
-                return str(json.loads(text).get("phase", ""))
-            except Exception:
-                pass
+    if data := _ws_internal_json(
+        "POST",
+        "/internal/sim-progress",
+        {
+            "room": room,
+            "goal": goal_name,
+            "island_id": eff_iid,
+            "generation": int(generation),
+            "verified_count": int(verified_count),
+        },
+        timeout=timeout_sec,
+    ):
+        return str(data.get("phase", ""))
     return ""
 
 
@@ -1550,7 +1536,7 @@ def _broadcast_room_event(
     clean_goal = (goal or "").strip()
     eff_iid = max(0, int(island_id))
     if ws_bridge.is_running():
-        raw_payload = json.dumps(payload, separators=(",", ":"))
+        raw_payload = compact_json(payload)
         if clean_goal:
             mummy_ws.broadcast_island_payload(room, clean_goal, eff_iid, raw_payload)
         else:
@@ -1635,15 +1621,10 @@ def api_worker_results(request: HttpRequest, room: str) -> JsonResponse:
     room_obj = Room.objects.filter(slug=room).first()
     if not _verify_worker_token(request, room_obj):
         return JsonResponse({"ok": False, "error": "Invalid or missing worker token."}, status=403)
-    if size_err := _check_request_content_length(request):
-        return JsonResponse({"ok": False, "error": size_err}, status=413)
-
-    try:
-        payload = json.loads(request.body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return JsonResponse({"ok": False, "error": "Invalid JSON."}, status=400)
-    if not isinstance(payload, dict):
-        return JsonResponse({"ok": False, "error": "Invalid worker payload."}, status=400)
+    payload, err = _parse_json_body(request, check_size=True, invalid_type_error="Invalid worker payload.")
+    if err is not None:
+        return err
+    assert payload is not None
 
     goal_name = str(payload.get("goal") or "").strip()[:64]
     island_id = _parse_optional_island_id(payload.get("island_id", payload.get("island"))) or 0
@@ -2108,12 +2089,10 @@ def api_crowd_claim(request: HttpRequest, room: str) -> JsonResponse:
     """Claim a disjoint shard of unevaluated MuJoCo individuals for local client simulation."""
     payload: dict = {}
     if request.method == "POST" and request.body:
-        try:
-            parsed = json.loads(request.body.decode("utf-8"))
-            if isinstance(parsed, dict):
-                payload = parsed
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return JsonResponse({"ok": False, "error": "Invalid JSON."}, status=400)
+        parsed, err = _parse_json_body(request, allow_empty=True)
+        if err is not None:
+            return err
+        payload = parsed or {}
 
     req_goal = str(payload.get("goal") or request.GET.get("goal", "")).strip()[:64]
     raw_island = payload.get("island_id", payload.get("island", request.GET.get("island_id", request.GET.get("island"))))
@@ -2217,11 +2196,7 @@ def api_crowd_claim(request: HttpRequest, room: str) -> JsonResponse:
             "sharded": _is_goal_sharded(spec, pop_total),
             "crowd_shard_threshold": spec.crowd_shard_threshold,
             "crowd_shard_size": spec.crowd_shard_size,
-            "eval_seeds": (
-                list(lunarlander_eval_seeds_for_generation(generation))
-                if task_id == "lunarlander"
-                else list(spec.eval_seeds or [0, 1])
-            ),
+            "eval_seeds": eval_seeds_for_generation(task_id, generation),
             "base_hash": g_index.base_hash,
             "contributor_id": cid,
             "total_count": pop_total,
@@ -2318,14 +2293,10 @@ def api_crowd_results(request: HttpRequest, room: str) -> JsonResponse:
     trust_cfg = get_config().trust
     if not trust_cfg.enabled:
         return JsonResponse({"ok": True, "accepted": 0, "items": [], "disabled": True})
-    if size_err := _check_request_content_length(request):
-        return JsonResponse({"ok": False, "error": size_err}, status=413)
-    try:
-        payload = json.loads(request.body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return JsonResponse({"ok": False, "error": "Invalid JSON."}, status=400)
-    if not isinstance(payload, dict):
-        return JsonResponse({"ok": False, "error": "Invalid crowd payload."}, status=400)
+    payload, err = _parse_json_body(request, check_size=True, invalid_type_error="Invalid crowd payload.")
+    if err is not None:
+        return err
+    assert payload is not None
 
     goal_name = str(payload.get("goal") or "").strip()[:64]
     island_id = _parse_optional_island_id(payload.get("island_id", payload.get("island"))) or 0
@@ -2776,7 +2747,7 @@ def _perform_admin_clear(room: str, goal: str, configured: str) -> tuple[bool, i
             for g_name in known_goals:
                 reset_populora_goal_runtime(room, g_name)
             goals_payload = [
-                ws_bridge._build_goal_entry(
+                ws_bridge.build_goal_entry(
                     g_name,
                     task_by_goal.get(g_name, "image"),
                     int(pop_map.get(g_name, cap_by_goal.get(g_name) or settings.POPULATION_SIZE)),
@@ -2897,12 +2868,10 @@ def admin_reset_page(request: HttpRequest) -> HttpResponse:
 
 
 def _handle_admin_json_action(request: HttpRequest, default_action: str) -> JsonResponse:
-    try:
-        payload = json.loads(request.body.decode("utf-8") or "{}")
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return JsonResponse({"ok": False, "error": "Invalid JSON body."}, status=400)
-    if not isinstance(payload, dict):
-        return JsonResponse({"ok": False, "error": "JSON object required."}, status=400)
+    payload, err = _parse_json_body(request, allow_empty=True, invalid_type_error="JSON object required.")
+    if err is not None:
+        return err
+    assert payload is not None
 
     auth_header = request.headers.get("Authorization", "")
     bearer = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""

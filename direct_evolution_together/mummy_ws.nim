@@ -131,6 +131,7 @@ type
     stale_timeout_ms: int64
     evolve_watchdog_ms: int64
     population_size: int
+    pop_size_override: bool
     params: GoalParams
     max_hot_islands: int
     island_idle_evict_ms: int64
@@ -142,6 +143,7 @@ type
     default_pop_size: int
     max_pop_size: int
     default_min_votes: int
+    default_max_votes: int
     crowd_shard_threshold: int
     has_elite_override: bool
     default_elite_frac: float
@@ -362,6 +364,7 @@ func default_runtime_config(): RuntimeConfig {.inline.} =
     stale_timeout_ms: default_stale_timeout_ms,
     evolve_watchdog_ms: default_evolve_watchdog_ms,
     population_size: default_population_size,
+    pop_size_override: false,
     params: default_goal_params(),
     max_hot_islands: default_max_hot_islands,
     island_idle_evict_ms: default_island_idle_evict_ms,
@@ -388,6 +391,19 @@ func default_task_configs(): Table[string, TaskConfig] =
     default_pop_size: 16,
     max_pop_size: 128,
     default_min_votes: 4,
+    crowd_shard_threshold: 64,
+    has_elite_override: true,
+    default_elite_frac: 0.25,
+    default_brood_size: default_brood_size,
+  )
+  result["snake"] = TaskConfig(
+    is_control: true,
+    sim_phase_enabled: true,
+    default_auto_evolve: false,
+    default_pop_size: 32,
+    max_pop_size: 128,
+    default_min_votes: 32,
+    default_max_votes: 32,
     crowd_shard_threshold: 64,
     has_elite_override: true,
     default_elite_frac: 0.25,
@@ -597,12 +613,37 @@ proc task_cfg_locked(task: string): TaskConfig {.gcsafe.} =
 proc max_pop_for_task_locked(task: string): int {.gcsafe, inline.} =
   task_cfg_locked(task).max_pop_size
 
+func non_empty_or(raw, fallback: string): string {.inline.} =
+  if raw.strip().len > 0: raw else: fallback
+
+func new_room_evolution(dp: GoalParams; initializing: bool = false): RoomEvolution {.inline.} =
+  RoomEvolution(
+    goal_order: @[],
+    goals: init_table[string, GoalPopulation](),
+    pending_creates: init_hash_set[string](),
+    pending_create_tasks: init_table[string, string](),
+    pending_create_params: init_table[string, GoalParams](),
+    pending_create_env_params: init_table[string, string](),
+    default_params: dp,
+    initializing: initializing,
+  )
+
 proc default_pop_for_task_locked(task: string; base_pop: int): int {.gcsafe, inline.} =
   let tc = task_cfg_locked(task)
-  if tc.is_control: min(base_pop, tc.default_pop_size) else: base_pop
+  if not tc.is_control:
+    return base_pop
+  {.gcsafe.}:
+    if cfg.pop_size_override: min(base_pop, tc.default_pop_size) else: tc.default_pop_size
 
 proc default_min_votes_for_task_locked(task: string): int {.gcsafe, inline.} =
   task_cfg_locked(task).default_min_votes
+
+proc default_max_votes_for_task_locked(task: string; fallback: int): int {.gcsafe, inline.} =
+  let tc = task_cfg_locked(task)
+  if tc.default_max_votes > 0:
+    clamp(tc.default_max_votes, min_votes_per_user, max_votes_per_user)
+  else:
+    clamp(fallback, min_votes_per_user, max_votes_per_user)
 
 proc default_elite_frac_for_task_locked(task: string; fallback: float): float {.gcsafe, inline.} =
   let tc = task_cfg_locked(task)
@@ -2827,16 +2868,7 @@ proc populate_room_goals_locked(
   dp: GoalParams;
   detached_genomes: seq[string] = @[];
 ): RoomEvolution {.gcsafe.} =
-  result = RoomEvolution(
-    goal_order: @[],
-    goals: init_table[string, GoalPopulation](),
-    pending_creates: init_hash_set[string](),
-    pending_create_tasks: init_table[string, string](),
-    pending_create_params: init_table[string, GoalParams](),
-    pending_create_env_params: init_table[string, string](),
-    default_params: dp,
-    initializing: false,
-  )
+  result = new_room_evolution(dp)
   for idx in 0 ..< parsed.len:
     let item = parsed[idx]
     let name = item["name"].get_str()
@@ -2849,6 +2881,11 @@ proc populate_room_goals_locked(
       gp = parse_goal_params_json(item["params"], dp)
     if item.has_key("island_config") and item["island_config"].kind == JObject:
       gp.island_cfg = parse_island_config_json(item["island_config"], gp.island_cfg)
+    let item_max_v = item.get_or_default("max_votes_per_user").get_int(0)
+    if item_max_v > 0:
+      gp.max_votes_per_user = clamp(item_max_v, min_votes_per_user, max_votes_per_user)
+    elif not item.has_key("params"):
+      gp.max_votes_per_user = default_max_votes_for_task_locked(task, dp.max_votes_per_user)
     let item_mv = item.get_or_default("min_votes").get_int(-1)
     if item_mv > 0:
       gp.min_votes = clamp(item_mv, 1, max_round_min_votes)
@@ -2902,6 +2939,7 @@ proc upgrade_handler(request: Request) {.gcsafe.} =
     task_max_pop = max_population_size
     task_default_pop = default_population_size
     task_default_min_votes = 0
+    task_default_max_votes = default_max_votes_per_user
     task_default_elite = default_elite_frac
     task_default_brood = default_brood_size
   with_state_lock:
@@ -2911,6 +2949,7 @@ proc upgrade_handler(request: Request) {.gcsafe.} =
     task_max_pop = max_pop_for_task_locked(initial_task)
     task_default_pop = default_pop_for_task_locked(initial_task, base_cfg.population_size)
     task_default_min_votes = default_min_votes_for_task_locked(initial_task)
+    task_default_max_votes = default_max_votes_for_task_locked(initial_task, base_cfg.params.max_votes_per_user)
     task_default_elite = default_elite_frac_for_task_locked(initial_task, base_cfg.params.elite_frac)
     task_default_brood = default_brood_size_for_task_locked(initial_task, base_cfg.params.brood_size)
   let can_evolve =
@@ -2937,19 +2976,19 @@ proc upgrade_handler(request: Request) {.gcsafe.} =
     migration_interval: parse_clamped_int(request.query_params["mig_interval"], base_ic.migration_interval, 0, max_migration_interval),
     migration_count: parse_clamped_int(request.query_params["mig_count"], base_ic.migration_count, 0, max_migration_count),
     migration_frac: parse_clamped_float(request.query_params["mig_frac"], base_ic.migration_frac, 0.0, 0.5),
-    migrant_selection: (if request.query_params["mig_select"].strip().len > 0: request.query_params["mig_select"] else: base_ic.migrant_selection),
-    migrant_replacement: (if request.query_params["mig_replace"].strip().len > 0: request.query_params["mig_replace"] else: base_ic.migrant_replacement),
-    migration_topology: (if request.query_params["mig_topo"].strip().len > 0: request.query_params["mig_topo"] else: base_ic.migration_topology),
-    migration_direction: (if request.query_params["mig_dir"].strip().len > 0: request.query_params["mig_dir"] else: base_ic.migration_direction),
-    migration_edges_json: (if request.query_params["mig_edges"].strip().len > 0: request.query_params["mig_edges"] else: base_ic.migration_edges_json),
-    migration_mode: (if request.query_params["mig_mode"].strip().len > 0: request.query_params["mig_mode"] else: base_ic.migration_mode),
-    shard_strategy: (if request.query_params["shard"].strip().len > 0: request.query_params["shard"] else: base_ic.shard_strategy),
+    migrant_selection: non_empty_or(request.query_params["mig_select"], base_ic.migrant_selection),
+    migrant_replacement: non_empty_or(request.query_params["mig_replace"], base_ic.migrant_replacement),
+    migration_topology: non_empty_or(request.query_params["mig_topo"], base_ic.migration_topology),
+    migration_direction: non_empty_or(request.query_params["mig_dir"], base_ic.migration_direction),
+    migration_edges_json: non_empty_or(request.query_params["mig_edges"], base_ic.migration_edges_json),
+    migration_mode: non_empty_or(request.query_params["mig_mode"], base_ic.migration_mode),
+    shard_strategy: non_empty_or(request.query_params["shard"], base_ic.shard_strategy),
     target_researchers_per_island: parse_clamped_int(request.query_params["team_cap"], base_ic.target_researchers_per_island, 1, max_target_researchers_per_island),
   ))
   let req_params = GoalParams(
     max_votes_per_user: parse_clamped_int(
       request.query_params["max_votes"],
-      base_cfg.params.max_votes_per_user, min_votes_per_user, max_votes_per_user,
+      task_default_max_votes, min_votes_per_user, max_votes_per_user,
     ),
     min_votes: req_min_votes,
     mut_sigma: parse_clamped_float(
@@ -3309,16 +3348,7 @@ proc on_open(ws: WebSocket) {.gcsafe.} =
         let room_pop =
           if is_private: info.initial_pop_size
           else: cfg.population_size
-        room_evolution[info.room] = RoomEvolution(
-          goal_order: @[],
-          goals: init_table[string, GoalPopulation](),
-          pending_creates: init_hash_set[string](),
-          pending_create_tasks: init_table[string, string](),
-          pending_create_params: init_table[string, GoalParams](),
-          pending_create_env_params: init_table[string, string](),
-          default_params: room_params,
-          initializing: true,
-        )
+        room_evolution[info.room] = new_room_evolution(room_params, initializing = true)
         pending_evo_jobs.add(EvoJob(
           kind: EvoJobKind.init_room,
           room: info.room,
@@ -3564,6 +3594,7 @@ proc handle_create_goal(ws: WebSocket; payload: JsonNode) {.gcsafe.} =
           min_population_size, max_pop_for_task_locked(task_name),
         )
         let req_min_votes = payload.get_or_default("min_votes").get_int(default_min_votes_for_task_locked(task_name))
+        let task_default_max_votes = default_max_votes_for_task_locked(task_name, d.max_votes_per_user)
         let task_default_elite = default_elite_frac_for_task_locked(task_name, d.elite_frac)
         let task_default_brood = default_brood_size_for_task_locked(task_name, d.brood_size)
         let ic_src =
@@ -3573,7 +3604,7 @@ proc handle_create_goal(ws: WebSocket; payload: JsonNode) {.gcsafe.} =
             payload
         let g_ic = parse_island_config_json(ic_src, d.island_cfg)
         let g_params = clamp_goal_params(GoalParams(
-          max_votes_per_user: payload.get_or_default("max_votes_per_user").get_int(d.max_votes_per_user),
+          max_votes_per_user: payload.get_or_default("max_votes_per_user").get_int(task_default_max_votes),
           min_votes: req_min_votes,
           mut_sigma: payload.get_or_default("mutation_sigma").get_float(d.mut_sigma),
           elite_frac: payload.get_or_default("elite_frac").get_float(task_default_elite),
@@ -4620,14 +4651,38 @@ proc verify_internal_admin(request: Request): tuple[ok: bool, code: int, msg: st
     return (false, 403, "Forbidden")
   (true, 200, "")
 
-proc internal_room_goals_handler(request: Request) {.gcsafe.} =
+const json_headers = @[("Content-Type", "application/json")]
+
+proc respond_json(request: Request; body: string; code: int = 200) {.gcsafe, inline.} =
+  request.respond(code, json_headers, body)
+
+proc require_admin(request: Request): bool {.gcsafe.} =
   let auth = verify_internal_admin(request)
   if not auth.ok:
     request.respond(auth.code, body = auth.msg)
-    return
-  let room = request.path_params["room"]
+    return false
+  true
+
+proc require_admin_json(request: Request; parsed: var JsonNode): bool {.gcsafe.} =
+  if not require_admin(request):
+    return false
+  try:
+    parsed = parse_json(request.body)
+  except CatchableError:
+    request.respond(400, body = "Invalid JSON")
+    return false
+  true
+
+proc require_valid_room(request: Request; room: var string): bool {.gcsafe.} =
+  room = request.path_params["room"]
   if not is_valid_room(room):
     request.respond(400, body = "Invalid room name")
+    return false
+  true
+
+proc internal_room_goals_handler(request: Request) {.gcsafe.} =
+  var room: string
+  if not require_admin(request) or not require_valid_room(request, room):
     return
   var obj = new_j_object()
   with_state_lock:
@@ -4635,21 +4690,14 @@ proc internal_room_goals_handler(request: Request) {.gcsafe.} =
       for g_name in room_evolution[room].goal_order:
         if g_name in room_evolution[room].goals:
           obj[g_name] = %room_evolution[room].goals[g_name].votes.len
-  request.respond(200, @[("Content-Type", "application/json")], $obj)
+  request.respond_json($obj)
 
 proc apply_goal_reset*(room, goal_name, username, genomes_json: string) {.exportpy, gcsafe.}
 proc clear_room_evolution*(room, goals_json, goal_name, username: string) {.exportpy, gcsafe.}
 
 proc internal_goal_reset_handler(request: Request) {.gcsafe.} =
-  let auth = verify_internal_admin(request)
-  if not auth.ok:
-    request.respond(auth.code, body = auth.msg)
-    return
   var parsed: JsonNode
-  try:
-    parsed = parse_json(request.body)
-  except CatchableError:
-    request.respond(400, body = "Invalid JSON")
+  if not require_admin_json(request, parsed):
     return
   let room = parsed.get_or_default("room").get_str("")
   let goal_name = parsed.get_or_default("goal").get_str("")
@@ -4659,18 +4707,11 @@ proc internal_goal_reset_handler(request: Request) {.gcsafe.} =
     request.respond(400, body = "Missing room, goal, or genomes")
     return
   apply_goal_reset(room, goal_name, username, $genomes_node)
-  request.respond(200, @[("Content-Type", "application/json")], """{"ok":true}""")
+  request.respond_json("""{"ok":true}""")
 
 proc internal_room_clear_handler(request: Request) {.gcsafe.} =
-  let auth = verify_internal_admin(request)
-  if not auth.ok:
-    request.respond(auth.code, body = auth.msg)
-    return
   var parsed: JsonNode
-  try:
-    parsed = parse_json(request.body)
-  except CatchableError:
-    request.respond(400, body = "Invalid JSON")
+  if not require_admin_json(request, parsed):
     return
   let room = parsed.get_or_default("room").get_str("")
   let goal_name = parsed.get_or_default("goal").get_str("")
@@ -4680,7 +4721,7 @@ proc internal_room_clear_handler(request: Request) {.gcsafe.} =
     request.respond(400, body = "Missing room or goals")
     return
   clear_room_evolution(room, $goals_node, goal_name, username)
-  request.respond(200, @[("Content-Type", "application/json")], """{"ok":true}""")
+  request.respond_json("""{"ok":true}""")
 
 proc build_room_snapshot_json(
   room: string;
@@ -4802,25 +4843,15 @@ proc get_active_rooms_json*(): string {.exportpy, gcsafe.} =
         arr.add(%r)
   $arr
 
-proc get_room_goal_snapshot_json*(room, goal_name: string): string {.exportpy, gcsafe.} =
-  ## Return snapshot for a single goal in `room` without serializing unrelated tabs.
-  build_room_snapshot_json(room, sanitize_goal_name(goal_name))
-
 proc get_room_island_snapshot_json*(room, goal_name: string; island_id: int): string {.exportpy, gcsafe.} =
   build_room_snapshot_json(room, sanitize_goal_name(goal_name), island_id = island_id)
 
-proc get_room_goal_stubs_json*(room, goal_name: string): string {.exportpy, gcsafe.} =
-  ## Return lightweight metadata-only genome stubs (omitting LoRA adapters) for shard scheduling & rankings.
-  build_room_snapshot_json(room, sanitize_goal_name(goal_name), stubs_only = true)
-
 proc get_room_island_stubs_json*(room, goal_name: string; island_id: int): string {.exportpy, gcsafe.} =
+  ## Return lightweight metadata-only genome stubs (omitting LoRA adapters) for shard scheduling & rankings.
   build_room_snapshot_json(room, sanitize_goal_name(goal_name), stubs_only = true, island_id = island_id)
 
-proc get_room_goal_head_json*(room, goal_name: string): string {.exportpy, gcsafe.} =
-  ## Return O(1) ~200-byte goal header (generation, populationSize, phase, envParams) with zero genomes serialized.
-  build_room_snapshot_json(room, sanitize_goal_name(goal_name), include_genomes = false)
-
 proc get_room_island_head_json*(room, goal_name: string; island_id: int): string {.exportpy, gcsafe.} =
+  ## Return O(1) ~200-byte goal header (generation, populationSize, phase, envParams) with zero genomes serialized.
   build_room_snapshot_json(room, sanitize_goal_name(goal_name), include_genomes = false, island_id = island_id)
 
 proc get_room_island_slice_json*(room, goal_name: string; island_id, generation: int; indices_json: string): string {.exportpy, gcsafe.} =
@@ -4858,9 +4889,6 @@ proc get_room_island_slice_json*(room, goal_name: string; island_id, generation:
   result.add(",\"items\":")
   append_indexed_genome_items(result, pairs)
   result.add("}")
-
-proc get_room_goal_slice_json*(room, goal_name: string; generation: int; indices_json: string): string {.exportpy, gcsafe.} =
-  get_room_island_slice_json(room, goal_name, 0, generation, indices_json)
 
 proc pack_uuid_hit_json(room, goal, task, env_json: string; gen, idx: int; is_live: bool; genome_raw: string; island_id: int = 0; num_islands: int = 1): string {.gcsafe.} =
   result = new_string_of_cap(genome_raw.len + env_json.len + 204)
@@ -4962,11 +4990,8 @@ proc broadcast_island_payload*(room, goal_name: string; island_id: int; payload_
   if targets.len > 0:
     broadcast(targets, payload_json)
 
-proc broadcast_goal_payload*(room, goal_name, payload_json: string) {.exportpy, gcsafe.} =
-  broadcast_island_payload(room, goal_name, 0, payload_json)
-
 proc broadcast_room_payload*(room, payload_json: string) {.exportpy, gcsafe.} =
-  broadcast_goal_payload(room, "", payload_json)
+  broadcast_island_payload(room, "", 0, payload_json)
 
 proc request_island_load*(room, goal_name: string; island_id: int): bool {.exportpy, gcsafe.} =
   ## Ensure `island_id` is loaded (or has an in-flight load_island job). Returns true if already hot in RAM.
@@ -5094,34 +5119,20 @@ proc get_island_runtime_stats*(room, goal_name: string): string {.exportpy, gcsa
     })
 
 proc internal_room_snapshot_handler(request: Request) {.gcsafe.} =
-  let auth = verify_internal_admin(request)
-  if not auth.ok:
-    request.respond(auth.code, body = auth.msg)
-    return
-  let room = request.path_params["room"]
-  if not is_valid_room(room):
-    request.respond(400, body = "Invalid room name")
+  var room: string
+  if not require_admin(request) or not require_valid_room(request, room):
     return
   let goal_filter = sanitize_goal_name(request.query_params["goal"])
   let stubs_only = request.query_params["stubs"] == "1"
   let head_only = request.query_params["head"] == "1"
   let iid = parse_clamped_int(request.query_params["island"], 0, 0, max_islands - 1)
-  request.respond(
-    200,
-    @[("Content-Type", "application/json")],
+  request.respond_json(
     build_room_snapshot_json(room, goal_filter, stubs_only = stubs_only, include_genomes = not head_only, island_id = iid),
   )
 
 proc internal_room_slice_handler(request: Request) {.gcsafe.} =
-  let auth = verify_internal_admin(request)
-  if not auth.ok:
-    request.respond(auth.code, body = auth.msg)
-    return
   var parsed: JsonNode
-  try:
-    parsed = parse_json(request.body)
-  except CatchableError:
-    request.respond(400, body = "Invalid JSON")
+  if not require_admin_json(request, parsed):
     return
   let room = parsed.get_or_default("room").get_str("")
   let goal_name = parsed.get_or_default("goal").get_str("")
@@ -5131,18 +5142,11 @@ proc internal_room_slice_handler(request: Request) {.gcsafe.} =
   if not is_valid_room(room) or goal_name.len == 0 or indices_node == nil or indices_node.kind != JArray:
     request.respond(400, body = "Missing room, goal, or indices")
     return
-  request.respond(200, @[("Content-Type", "application/json")], get_room_island_slice_json(room, goal_name, island_id, generation, $indices_node))
+  request.respond_json(get_room_island_slice_json(room, goal_name, island_id, generation, $indices_node))
 
 proc internal_room_broadcast_handler(request: Request) {.gcsafe.} =
-  let auth = verify_internal_admin(request)
-  if not auth.ok:
-    request.respond(auth.code, body = auth.msg)
-    return
   var parsed: JsonNode
-  try:
-    parsed = parse_json(request.body)
-  except CatchableError:
-    request.respond(400, body = "Invalid JSON")
+  if not require_admin_json(request, parsed):
     return
   let room = parsed.get_or_default("room").get_str("")
   let goal_filter = sanitize_goal_name(parsed.get_or_default("goal").get_str(""))
@@ -5152,22 +5156,24 @@ proc internal_room_broadcast_handler(request: Request) {.gcsafe.} =
     request.respond(400, body = "Missing room or payload")
     return
   broadcast_island_payload(room, goal_filter, island_id, $payload_node)
-  request.respond(200, @[("Content-Type", "application/json")], """{"ok":true}""")
+  request.respond_json("""{"ok":true}""")
+
+proc count_unique_peers_locked(sockets: HashSet[WebSocket]): int {.gcsafe.} =
+  var uniq_cids = init_hash_set[string]()
+  var anon_cnt = 0
+  {.gcsafe.}:
+    for ws in sockets:
+      if ws in clients:
+        let c = clients[ws].cid
+        if c.len >= 8: uniq_cids.incl(c)
+        else: inc anon_cnt
+  uniq_cids.len + anon_cnt
 
 proc get_room_peer_count*(room: string): int {.exportpy, gcsafe.} =
   ## Return number of unique active client sessions currently connected to `room`.
   with_state_lock:
     if room in rooms:
-      var uniq_cids = init_hash_set[string]()
-      var anon_cnt = 0
-      for ws in rooms[room]:
-        if ws in clients:
-          let c = clients[ws].cid
-          if c.len >= 8:
-            uniq_cids.incl(c)
-          else:
-            inc anon_cnt
-      result = uniq_cids.len + anon_cnt
+      result = count_unique_peers_locked(rooms[room])
 
 proc get_island_peer_count*(room, goal_name: string; island_id: int): int {.exportpy, gcsafe.} =
   let clean_goal = sanitize_goal_name(goal_name)
@@ -5176,14 +5182,7 @@ proc get_island_peer_count*(room, goal_name: string; island_id: int): int {.expo
       let g = room_evolution[room].goals[clean_goal]
       if g.is_archipelago():
         if island_id in g.island_members:
-          var uniq_cids = init_hash_set[string]()
-          var anon_cnt = 0
-          for ws in g.island_members[island_id]:
-            if ws in clients:
-              let c = clients[ws].cid
-              if c.len >= 8: uniq_cids.incl(c)
-              else: inc anon_cnt
-          return uniq_cids.len + anon_cnt
+          return count_unique_peers_locked(g.island_members[island_id])
         return 0
   get_room_peer_count(room)
 
@@ -5271,34 +5270,16 @@ proc notify_island_sim_progress*(
     broadcast(targets, sys_msg)
   next_phase
 
-proc notify_goal_sim_progress*(
-  room, goal_name: string;
-  generation, verified_count: int;
-): string {.exportpy, gcsafe.} =
-  notify_island_sim_progress(room, goal_name, 0, generation, verified_count)
-
 proc internal_room_peers_handler(request: Request) {.gcsafe.} =
-  let auth = verify_internal_admin(request)
-  if not auth.ok:
-    request.respond(auth.code, body = auth.msg)
-    return
-  let room = request.path_params["room"]
-  if not is_valid_room(room):
-    request.respond(400, body = "Invalid room name")
+  var room: string
+  if not require_admin(request) or not require_valid_room(request, room):
     return
   let cnt = get_room_peer_count(room)
-  request.respond(200, @[("Content-Type", "application/json")], $(%*{"ok": true, "peers": cnt}))
+  request.respond_json($(%*{"ok": true, "peers": cnt}))
 
 proc internal_sim_progress_handler(request: Request) {.gcsafe.} =
-  let auth = verify_internal_admin(request)
-  if not auth.ok:
-    request.respond(auth.code, body = auth.msg)
-    return
   var parsed: JsonNode
-  try:
-    parsed = parse_json(request.body)
-  except CatchableError:
-    request.respond(400, body = "Invalid JSON")
+  if not require_admin_json(request, parsed):
     return
   let room = parsed.get_or_default("room").get_str("")
   let goal_name = parsed.get_or_default("goal").get_str("")
@@ -5306,33 +5287,21 @@ proc internal_sim_progress_handler(request: Request) {.gcsafe.} =
   let generation = parsed.get_or_default("generation").get_int(0)
   let verified_count = parsed.get_or_default("verified_count").get_int(0)
   let phase = notify_island_sim_progress(room, goal_name, island_id, generation, verified_count)
-  request.respond(200, @[("Content-Type", "application/json")], $(%*{"ok": true, "phase": phase}))
+  request.respond_json($(%*{"ok": true, "phase": phase}))
 
 proc internal_room_islands_handler(request: Request) {.gcsafe.} =
-  let auth = verify_internal_admin(request)
-  if not auth.ok:
-    request.respond(auth.code, body = auth.msg)
-    return
-  let room = request.path_params["room"]
-  if not is_valid_room(room):
-    request.respond(400, body = "Invalid room name")
+  var room: string
+  if not require_admin(request) or not require_valid_room(request, room):
     return
   let goal_name = sanitize_goal_name(request.query_params["goal"])
   let offset = parse_clamped_int(request.query_params["offset"], 0, 0, max_islands)
   let limit = parse_clamped_int(request.query_params["limit"], 64, 1, 256)
   let filter_mode = request.query_params["filter"]
-  request.respond(200, @[("Content-Type", "application/json")], get_islands_overview_json(room, goal_name, offset, limit, filter_mode))
+  request.respond_json(get_islands_overview_json(room, goal_name, offset, limit, filter_mode))
 
 proc internal_pick_crowd_island_handler(request: Request) {.gcsafe.} =
-  let auth = verify_internal_admin(request)
-  if not auth.ok:
-    request.respond(auth.code, body = auth.msg)
-    return
   var parsed: JsonNode
-  try:
-    parsed = parse_json(request.body)
-  except CatchableError:
-    request.respond(400, body = "Invalid JSON")
+  if not require_admin_json(request, parsed):
     return
   let room = parsed.get_or_default("room").get_str("")
   let goal_name = parsed.get_or_default("goal").get_str("")
@@ -5341,26 +5310,20 @@ proc internal_pick_crowd_island_handler(request: Request) {.gcsafe.} =
     request.respond(400, body = "Missing room or goal")
     return
   let chosen = pick_crowd_work_island(room, goal_name, req_island)
-  request.respond(200, @[("Content-Type", "application/json")], $(%*{"ok": true, "island_id": chosen}))
+  request.respond_json($(%*{"ok": true, "island_id": chosen}))
 
 proc internal_room_uuid_handler(request: Request) {.gcsafe.} =
-  let auth = verify_internal_admin(request)
-  if not auth.ok:
-    request.respond(auth.code, body = auth.msg)
+  var room: string
+  if not require_admin(request) or not require_valid_room(request, room):
     return
-  let room = request.path_params["room"]
-  let ind_uuid = request.path_params["uuid"]
-  if not is_valid_room(room):
-    request.respond(400, body = "Invalid room name")
-    return
-  let found = get_room_individual_by_uuid_json(room, ind_uuid)
+  let found = get_room_individual_by_uuid_json(room, request.path_params["uuid"])
   if found.len == 0:
-    request.respond(404, @[("Content-Type", "application/json")], """{"ok":false}""")
+    request.respond_json("""{"ok":false}""", code = 404)
     return
-  request.respond(200, @[("Content-Type", "application/json")], found)
+  request.respond_json(found)
 
 proc ws_health_handler(request: Request) {.gcsafe.} =
-  request.respond(200, @[("Content-Type", "application/json")], """{"status":"ok","service":"ws"}""")
+  request.respond_json("""{"status":"ok","service":"ws"}""")
 
 proc serve_thread_proc(args: tuple[host: string, port: int]) {.thread.} =
   {.gcsafe.}:
@@ -5461,9 +5424,10 @@ proc set_heartbeat_config*(ping_interval_ms, stale_timeout_ms: int; evolve_watch
     cfg.stale_timeout_ms = max(0'i64, int64(stale_timeout_ms))
     cfg.evolve_watchdog_ms = max(0'i64, int64(evolve_watchdog_ms))
 
-proc set_default_population_size*(pop_size: int) {.exportpy.} =
+proc set_default_population_size*(pop_size: int; is_override: bool = false) {.exportpy.} =
   with_state_lock:
     cfg.population_size = clamp(pop_size, min_population_size, max_population_size)
+    cfg.pop_size_override = is_override
 
 proc set_default_max_votes*(max_votes: int) {.exportpy.} =
   with_state_lock:
@@ -5522,6 +5486,7 @@ proc register_task_configs*(configs_json: string) {.exportpy.} =
           max_population_size,
         ),
         default_min_votes: max(0, min(max_round_min_votes, item.get_or_default("default_min_votes").get_int(0))),
+        default_max_votes: max(0, min(max_votes_per_user, item.get_or_default("default_max_votes").get_int(0))),
         crowd_shard_threshold: clamp(
           item.get_or_default("crowd_shard_threshold").get_int(default_crowd_shard_threshold),
           min_population_size,
@@ -5630,11 +5595,7 @@ proc apply_room_init*(room, goals_json: string) {.exportpy.} =
   for item in outbox:
     broadcast(item.targets, item.payload)
 
-proc apply_goal_create_impl(
-  room, goal_name, task_override, username, genomes_json: string;
-  min_votes: int = -1;
-  env_params_override: string = "";
-) =
+proc apply_goal_create_with_env*(room, goal_name, username, genomes_json, env_params_json: string) {.exportpy.} =
   var
     outbox: seq[PendingBroadcast] = @[]
     sys_payload: string
@@ -5643,14 +5604,13 @@ proc apply_goal_create_impl(
   with_state_lock:
     if room in room_evolution:
       room_evolution[room].pending_creates.excl(goal_name)
-      var task_name = if task_override.len > 0: sanitize_task_name_locked(task_override) else: "image"
+      var task_name = "image"
       if goal_name in room_evolution[room].pending_create_tasks:
-        if task_override.len == 0:
-          task_name = sanitize_task_name_locked(room_evolution[room].pending_create_tasks[goal_name])
+        task_name = sanitize_task_name_locked(room_evolution[room].pending_create_tasks[goal_name])
         room_evolution[room].pending_create_tasks.del(goal_name)
-      var env_p_json = if env_params_override.len > 0: env_params_override else: "{}"
+      var env_p_json = if env_params_json.len > 0: env_params_json else: "{}"
       if goal_name in room_evolution[room].pending_create_env_params:
-        if env_params_override.len == 0:
+        if env_params_json.len == 0:
           env_p_json = room_evolution[room].pending_create_env_params[goal_name]
         room_evolution[room].pending_create_env_params.del(goal_name)
       var gp = room_evolution[room].default_params
@@ -5659,9 +5619,9 @@ proc apply_goal_create_impl(
       if goal_name in room_evolution[room].pending_create_params:
         gp = room_evolution[room].pending_create_params[goal_name]
         room_evolution[room].pending_create_params.del(goal_name)
-      if min_votes > 0:
-        gp.min_votes = clamp(min_votes, 1, max_round_min_votes)
-      elif gp.min_votes <= 0:
+      else:
+        gp.max_votes_per_user = default_max_votes_for_task_locked(task_name, gp.max_votes_per_user)
+      if gp.min_votes <= 0:
         gp.min_votes = default_min_votes_for_task_locked(task_name)
       if goal_name notin room_evolution[room].goals:
         let created = init_goal_population_locked(
@@ -5685,9 +5645,6 @@ proc apply_goal_create_impl(
       broadcast(item.targets, item.payload)
     if targets.len > 0:
       broadcast(targets, sys_payload)
-
-proc apply_goal_create_with_env*(room, goal_name, username, genomes_json, env_params_json: string) {.exportpy.} =
-  apply_goal_create_impl(room, goal_name, "", username, genomes_json, -1, env_params_json)
 
 proc clear_room_evolution*(room, goals_json, goal_name, username: string) {.exportpy, gcsafe.} =
   let target_goal = goal_name.strip()
@@ -5781,16 +5738,7 @@ proc clear_room_evolution*(room, goals_json, goal_name, username: string) {.expo
         if rooms.get_or_default(room).len == 0:
           room_evolution.del(room)
         else:
-          room_evolution[room] = RoomEvolution(
-            goal_order: @[],
-            goals: init_table[string, GoalPopulation](),
-            pending_creates: init_hash_set[string](),
-            pending_create_tasks: init_table[string, string](),
-            pending_create_params: init_table[string, GoalParams](),
-            pending_create_env_params: init_table[string, string](),
-            default_params: dp,
-            initializing: false,
-          )
+          room_evolution[room] = new_room_evolution(dp)
           queue_evolution_state_outbox_locked(room, outbox)
           sys_payload = system_msg_payload(username & " cleared room evolution state")
           targets = room_targets(room)
@@ -6226,9 +6174,6 @@ proc cancel_island_evolve*(room, goal_name: string; island_id: int) {.exportpy, 
   if votes_payload.len > 0 and targets.len > 0:
     broadcast(targets, votes_payload)
 
-proc cancel_goal_evolve*(room, goal_name: string) {.exportpy, gcsafe.} =
-  cancel_island_evolve(room, goal_name, 0)
-
 proc cancel_goal_create*(room, goal_name: string) {.exportpy, gcsafe.} =
   with_state_lock:
     if room in room_evolution:
@@ -6343,16 +6288,7 @@ proc restore_room_state*(room, state_json: string) {.exportpy.} =
   with_state_lock:
     purge_room_zones_locked(room)
     let dp = parse_goal_params_json(parsed.get_or_default("default_params"), cfg.params)
-    var evo = RoomEvolution(
-      goal_order: @[],
-      goals: init_table[string, GoalPopulation](),
-      pending_creates: init_hash_set[string](),
-      pending_create_tasks: init_table[string, string](),
-      pending_create_params: init_table[string, GoalParams](),
-      pending_create_env_params: init_table[string, string](),
-      default_params: dp,
-      initializing: false,
-    )
+    var evo = new_room_evolution(dp)
     for goal_idx in 0 ..< goals_node.len:
       let item = goals_node[goal_idx]
       if item.kind != JObject:

@@ -5,6 +5,8 @@ from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
 
+from direct_evolution_together._utils import clamp
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
@@ -37,28 +39,27 @@ def load_dotenv() -> None:
 load_dotenv()
 
 
+def _resolve_data_path(env_var: str, dev_rel: str, xdg_rel: str, *, mkdir_dir: bool = False) -> Path:
+    """Resolve a path from env override, repo checkout (when manage.py exists), or XDG_DATA_HOME."""
+    if env_path := os.getenv(env_var):
+        path = Path(env_path)
+    elif (BASE_DIR / "manage.py").exists():
+        path = BASE_DIR / dev_rel
+    else:
+        data_dir = Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "direct-evolution-together"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        path = data_dir / xdg_rel
+    if mkdir_dir:
+        path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def _resolve_db_path() -> Path:
-    """Use repo db.sqlite3 in development, or a user data dir when pip-installed."""
-    env_path = os.getenv("DET_DB_PATH")
-    if env_path:
-        return Path(env_path)
-    if (BASE_DIR / "manage.py").exists():
-        return BASE_DIR / "db.sqlite3"
-    data_dir = Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "direct-evolution-together"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    return data_dir / "db.sqlite3"
+    return _resolve_data_path("DET_DB_PATH", "db.sqlite3", "db.sqlite3")
+
 
 def _resolve_media_dir() -> Path:
-    """Store cached media renders beside db.sqlite3 in dev or XDG data dir."""
-    env_path = os.getenv("DET_MEDIA_DIR")
-    if env_path:
-        p = Path(env_path)
-    elif (BASE_DIR / "manage.py").exists():
-        p = BASE_DIR / "media"
-    else:
-        p = Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "direct-evolution-together" / "media"
-    p.mkdir(parents=True, exist_ok=True)
-    return p
+    return _resolve_data_path("DET_MEDIA_DIR", "media", "media", mkdir_dir=True)
 
 
 DEBUG = os.getenv("DJANGO_DEBUG", "1") == "1"
@@ -137,20 +138,20 @@ WS_VIA_PROXY = os.getenv("DET_WS_PROXY", "1" if SUBPATH else "0") == "1"
 WS_HOST = os.getenv("MUMMY_WS_HOST", "127.0.0.1")
 WS_PORT = int(os.getenv("MUMMY_WS_PORT", "8001"))
 POPULATION_SIZE_OVERRIDE = os.getenv("MUMMY_POP_SIZE_OVERRIDE", "0") == "1"
-POPULATION_SIZE = max(3, min(1024, int(os.getenv("MUMMY_POP_SIZE", "30"))))
+POPULATION_SIZE = clamp(int(os.getenv("MUMMY_POP_SIZE", "30")), 3, 1024)
 MIN_VOTES_EXPLICIT = bool(os.getenv("MUMMY_MIN_VOTES", "").strip())
 MIN_VOTES_OVERRIDE = os.getenv("MUMMY_MIN_VOTES_OVERRIDE", "0") == "1"
-MIN_VOTES = max(1, min(1024, int(os.getenv("MUMMY_MIN_VOTES", "20"))))
-COUNTDOWN_MS = max(100, min(60000, int(os.getenv("MUMMY_COUNTDOWN_MS", "8000"))))
-MAX_VOTES_PER_USER = max(1, min(256, int(os.getenv("MUMMY_MAX_VOTES", "20"))))
-MUTATION_SIGMA = max(0.05, min(1.0, float(os.getenv("MUMMY_MUT_SIGMA", "0.30"))))
-ELITE_FRAC = max(0.0, min(0.5, float(os.getenv("MUMMY_ELITE_FRAC", "0.20"))))
-CROSSOVER_RATE = max(0.0, min(1.0, float(os.getenv("MUMMY_CROSSOVER_RATE", "0.75"))))
-BROOD_SIZE = max(1, min(8, int(os.getenv("MUMMY_BROOD_SIZE", "1"))))
-NUM_ISLANDS = max(1, min(1024, int(os.getenv("DET_NUM_ISLANDS", "1"))))
-MIGRATION_INTERVAL = max(0, min(1000, int(os.getenv("DET_MIGRATION_INTERVAL", "5"))))
-MIGRATION_COUNT = max(0, min(256, int(os.getenv("DET_MIGRATION_COUNT", "2"))))
-MIGRATION_FRAC = max(0.0, min(0.5, float(os.getenv("DET_MIGRATION_FRAC", "0.0"))))
+MIN_VOTES = clamp(int(os.getenv("MUMMY_MIN_VOTES", "20")), 1, 1024)
+COUNTDOWN_MS = clamp(int(os.getenv("MUMMY_COUNTDOWN_MS", "8000")), 100, 60000)
+MAX_VOTES_PER_USER = clamp(int(os.getenv("MUMMY_MAX_VOTES", "20")), 1, 256)
+MUTATION_SIGMA = clamp(float(os.getenv("MUMMY_MUT_SIGMA", "0.30")), 0.05, 1.0)
+ELITE_FRAC = clamp(float(os.getenv("MUMMY_ELITE_FRAC", "0.20")), 0.0, 0.5)
+CROSSOVER_RATE = clamp(float(os.getenv("MUMMY_CROSSOVER_RATE", "0.75")), 0.0, 1.0)
+BROOD_SIZE = clamp(int(os.getenv("MUMMY_BROOD_SIZE", "1")), 1, 8)
+NUM_ISLANDS = clamp(int(os.getenv("DET_NUM_ISLANDS", "1")), 1, 1024)
+MIGRATION_INTERVAL = clamp(int(os.getenv("DET_MIGRATION_INTERVAL", "5")), 0, 1000)
+MIGRATION_COUNT = clamp(int(os.getenv("DET_MIGRATION_COUNT", "2")), 0, 256)
+MIGRATION_FRAC = clamp(float(os.getenv("DET_MIGRATION_FRAC", "0.0")), 0.0, 0.5)
 MIGRANT_SELECTION = os.getenv("DET_MIGRANT_SELECTION", "elites").strip().lower()
 MIGRANT_REPLACEMENT = os.getenv("DET_MIGRANT_REPLACEMENT", "replace_worst").strip().lower()
 MIGRATION_TOPOLOGY = os.getenv("DET_MIGRATION_TOPOLOGY", "ring_cw").strip().lower()
@@ -158,8 +159,8 @@ MIGRATION_DIRECTION = os.getenv("DET_MIGRATION_DIRECTION", "forward").strip().lo
 MIGRATION_EDGES = os.getenv("DET_MIGRATION_EDGES", "").strip()
 MIGRATION_MODE = os.getenv("DET_MIGRATION_MODE", "async").strip().lower()
 SHARD_STRATEGY = os.getenv("DET_SHARD_STRATEGY", "least_loaded").strip().lower()
-TARGET_RESEARCHERS_PER_ISLAND = max(1, min(64, int(os.getenv("DET_TARGET_RESEARCHERS_PER_ISLAND", "1"))))
-MAX_HOT_ISLANDS = max(1, min(1024, int(os.getenv("DET_MAX_HOT_ISLANDS", "64"))))
+TARGET_RESEARCHERS_PER_ISLAND = clamp(int(os.getenv("DET_TARGET_RESEARCHERS_PER_ISLAND", "1")), 1, 64)
+MAX_HOT_ISLANDS = clamp(int(os.getenv("DET_MAX_HOT_ISLANDS", "64")), 1, 1024)
 ISLAND_IDLE_EVICT_MS = max(0, int(os.getenv("DET_ISLAND_IDLE_EVICT_MS", "300000")))
 LOBBY_GOAL_ISLANDS = os.getenv("DET_LOBBY_GOAL_ISLANDS", "").strip()
 DEFAULT_ISLAND_CONFIG = {

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import math
 from typing import Any, Callable, Mapping, Sequence
 
@@ -17,12 +16,10 @@ from Box2D.b2 import (
 import numpy as np
 from PIL import Image, ImageDraw
 
+from direct_evolution_together._utils import parse_bool, safe_clamped_float, signed
 from direct_evolution_together.cppn import CPPN
-from direct_evolution_together.populora_engine import (
-    _decode_f16_b64,
-    get_or_create_base_model,
-)
 
+from .policy_np import compile_populora_numpy_policy
 from .rng import mulberry32
 from .substrate import get_substrate
 
@@ -177,18 +174,12 @@ def lunarlander_eval_seeds_for_generation(generation: int = 0) -> tuple[int, int
 
 def _resolve_lunar_env_params(env_params: Mapping[str, Any] | None = None) -> tuple[float, bool, float, float]:
     p = env_params if isinstance(env_params, Mapping) else {}
-    raw_g = float(p.get("gravity", LUNARLANDER_GRAVITY))
-    gravity = max(-11.99, min(-0.1, raw_g)) if math.isfinite(raw_g) else LUNARLANDER_GRAVITY
-    raw_wind = p.get("enable_wind", False)
-    if isinstance(raw_wind, bool):
-        enable_wind = raw_wind
-    else:
-        enable_wind = str(raw_wind).strip().lower() in ("1", "true", "yes", "on")
-    raw_wp = float(p.get("wind_power", 15.0))
-    wind_power = max(0.0, min(20.0, raw_wp)) if math.isfinite(raw_wp) else 15.0
-    raw_tp = float(p.get("turbulence_power", 1.5))
-    turbulence_power = max(0.0, min(2.0, raw_tp)) if math.isfinite(raw_tp) else 1.5
-    return gravity, enable_wind, wind_power, turbulence_power
+    return (
+        safe_clamped_float(p.get("gravity"), LUNARLANDER_GRAVITY, -11.99, -0.1),
+        parse_bool(p.get("enable_wind"), fallback=False),
+        safe_clamped_float(p.get("wind_power"), 15.0, 0.0, 20.0),
+        safe_clamped_float(p.get("turbulence_power"), 1.5, 0.0, 2.0),
+    )
 
 
 def lunarlander_obs_from_body(
@@ -525,72 +516,18 @@ def lunarlander_heuristic(obs: Sequence[float]) -> tuple[float, float]:
     )
 
 
-def _decode_base_tensor_np(entry: Mapping[str, Any]) -> np.ndarray:
-    shape = tuple(int(d) for d in entry["shape"])
-    raw = base64.b64decode(str(entry["b64"]), validate=True)
-    dtype = "<f4" if entry.get("dtype") == "f32" else "<f2"
-    return np.frombuffer(raw, dtype=dtype).astype(np.float32).reshape(shape).copy()
-
-
 def _compile_populora_weight_only_mlp(
     genome: Mapping[str, Any],
     base_model_payload: Mapping[str, Any] | None = None,
 ) -> Callable[[Sequence[float]], tuple[float, float]]:
-    """Compile a PopuLoRA WeightOnlyMLP (or standard MLP) genome into a fast NumPy forward function."""
-    if base_model_payload is None:
-        base_seed = int(genome.get("base_seed", 1))
-        base_hash = str(genome.get("base_hash") or "") or None
-        _, _, base_model_payload = get_or_create_base_model(
-            LUNARLANDER_POLICY_SPEC, base_seed=base_seed, base_hash=base_hash
-        )
-
-    arch = str(base_model_payload.get("arch") or "weight_only_mlp")
-    tensors_raw = base_model_payload["tensors"]
-    low_rank = int(genome.get("low_rank", base_model_payload.get("low_rank", LUNARLANDER_LOW_RANK)))
-    adapters = genome.get("adapters") if isinstance(genome.get("adapters"), Mapping) else {}
-
-    def merge_layer(path: str, has_bias: bool = False) -> tuple[np.ndarray, np.ndarray | None]:
-        w = _decode_base_tensor_np(tensors_raw[f"{path}.weight"])  # [out, in]
-        key = path.replace(".", "_")
-        ad = adapters.get(key) if isinstance(adapters, Mapping) else None
-        if isinstance(ad, Mapping) and ad.get("down") and ad.get("up"):
-            in_dim = w.shape[1]
-            out_dim = w.shape[0]
-            down = _decode_f16_b64(str(ad["down"]), (in_dim, low_rank)).numpy()
-            up = _decode_f16_b64(str(ad["up"]), (out_dim, low_rank)).numpy()
-            w = w + (up @ down.T).astype(np.float32)
-        b = _decode_base_tensor_np(tensors_raw[f"{path}.bias"]) if (has_bias and f"{path}.bias" in tensors_raw) else None
-        return np.ascontiguousarray(w.T, dtype=np.float32), b
-
-    if arch == "weight_only_mlp":
-        w0, _ = merge_layer("l0", has_bias=False)
-        w1, _ = merge_layer("l1", has_bias=False)
-        w2, _ = merge_layer("head", has_bias=False)
-        ones = np.ones((1,), dtype=np.float32)
-
-        def fwd_wo(obs: Sequence[float]) -> tuple[float, float]:
-            v0 = np.asarray((*obs, 1.0), dtype=np.float32)
-            h0 = np.maximum(0.0, v0 @ w0)
-            h1 = np.maximum(0.0, np.concatenate((h0, ones)) @ w1)
-            out = np.tanh(np.concatenate((h1, ones)) @ w2)
-            return float(out[0]), float(out[1])
-
-        return fwd_wo
-
-    w0, b0 = merge_layer("encoder.0", has_bias=True)
-    w1, b1 = merge_layer("encoder.2", has_bias=True)
-    w2, b2 = merge_layer("head", has_bias=True)
-    b0_z = b0 if b0 is not None else np.zeros((w0.shape[1],), dtype=np.float32)
-    b1_z = b1 if b1 is not None else np.zeros((w1.shape[1],), dtype=np.float32)
-    b2_z = b2 if b2 is not None else np.zeros((w2.shape[1],), dtype=np.float32)
-
-    def fwd_mlp(obs: Sequence[float]) -> tuple[float, float]:
-        h0 = np.tanh(np.asarray(obs, dtype=np.float32) @ w0 + b0_z)
-        h1 = np.tanh(h0 @ w1 + b1_z)
-        out = np.tanh(h1 @ w2 + b2_z)
-        return float(out[0]), float(out[1])
-
-    return fwd_mlp
+    fwd = compile_populora_numpy_policy(
+        "lunarlander",
+        genome,
+        policy_spec=LUNARLANDER_POLICY_SPEC,
+        base_model_payload=base_model_payload,
+        squash_output=True,
+    )
+    return lambda obs: fwd(obs)  # type: ignore[return-value]
 
 
 def _compile_policy(
@@ -709,10 +646,6 @@ def lunarlander_rollout(
     }
 
 
-def _signed(val: float, fmt: str = ".1f") -> str:
-    return f"+{format(val, fmt)}" if val >= 0 else format(val, fmt)
-
-
 def _summarize_lunarlander_rollouts(rollouts: Sequence[Mapping[str, Any]], seeds: Sequence[int]) -> dict[str, Any]:
     n = max(1, len(rollouts))
     returns = [float(r["return"]) for r in rollouts]
@@ -725,7 +658,7 @@ def _summarize_lunarlander_rollouts(rollouts: Sequence[Mapping[str, Any]], seeds
     crashed_count = sum(1 for r in rollouts if r.get("crashed"))
     solved = mean_ret >= LUNARLANDER_SOLVED_RETURN and landed_count >= max(1, (n * 2) // 3)
     tier = "solved" if solved else ("mid" if mean_ret >= LUNARLANDER_TIER_MID_RETURN or landed_count >= 1 else "")
-    disp = _signed(mean_ret, ".0f")
+    disp = signed(mean_ret, ".0f")
     return {
         "task": "lunarlander",
         "seeds": [int(s) for s in seeds],

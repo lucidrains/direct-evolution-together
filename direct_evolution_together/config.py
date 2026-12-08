@@ -13,6 +13,8 @@ import os
 from pathlib import Path
 import threading
 
+from direct_evolution_together._utils import clamp, exists, parse_bool
+
 _VALID_POLICIES = {"client_locked", "client_preferred", "server_only", "external_worker"}
 _VALID_AGGS = {"median", "weighted_mean"}
 _IMAGE_LOBBY_GOALS = ("Butterfly", "Galaxy", "Creature")
@@ -63,6 +65,7 @@ class EnvPolicyConfig:
     default_pop_size: int = 30
     max_pop_size: int = 128
     default_min_votes: int = 20
+    default_max_votes: int | None = None
     default_elite_frac: float | None = None
     default_brood_size: int = 1
     crowd_shard_threshold: int = 16
@@ -195,11 +198,29 @@ DEFAULT_ENV_POLICIES: dict[str, EnvPolicyConfig] = {
         crowd_shard_threshold=64,
         crowd_shard_size=8,
     ),
+    "snake": EnvPolicyConfig(
+        task="snake",
+        lobby_name="Snake",
+        lobby_default=True,
+        lobby_order=2,
+        execution_policy="client_preferred",
+        crowd_contribute=True,
+        sim_phase_enabled=True,
+        default_auto_evolve=False,
+        allow_server_video=True,
+        default_pop_size=32,
+        max_pop_size=128,
+        default_min_votes=32,
+        default_max_votes=32,
+        default_elite_frac=0.25,
+        crowd_shard_threshold=64,
+        crowd_shard_size=8,
+    ),
     "microduck": EnvPolicyConfig(
         task="microduck",
         lobby_name="Microduck",
         lobby_default=True,
-        lobby_order=2,
+        lobby_order=3,
         execution_policy="client_locked",
         crowd_contribute=True,
         sim_phase_enabled=True,
@@ -215,7 +236,7 @@ DEFAULT_ENV_POLICIES: dict[str, EnvPolicyConfig] = {
         task="unitree_go2",
         lobby_name="Unitree Go2",
         lobby_default=True,
-        lobby_order=3,
+        lobby_order=4,
         execution_policy="client_locked",
         crowd_contribute=True,
         sim_phase_enabled=True,
@@ -231,7 +252,7 @@ DEFAULT_ENV_POLICIES: dict[str, EnvPolicyConfig] = {
         task="so101",
         lobby_name="SO-102 Arm",
         lobby_default=True,
-        lobby_order=4,
+        lobby_order=5,
         execution_policy="client_locked",
         crowd_contribute=True,
         sim_phase_enabled=True,
@@ -248,7 +269,7 @@ DEFAULT_ENV_POLICIES: dict[str, EnvPolicyConfig] = {
         task="halfcheetah",
         lobby_name="HalfCheetah",
         lobby_default=True,
-        lobby_order=5,
+        lobby_order=6,
         execution_policy="client_locked",
         crowd_contribute=True,
         allow_server_video=True,
@@ -261,7 +282,7 @@ DEFAULT_ENV_POLICIES: dict[str, EnvPolicyConfig] = {
         task="cartpole",
         lobby_name="CartPole",
         lobby_default=True,
-        lobby_order=6,
+        lobby_order=7,
         execution_policy="client_preferred",
         crowd_contribute=False,
         allow_server_video=True,
@@ -289,6 +310,7 @@ _LARGE_POP_PRESET: dict[str, dict[str, object]] = {
     "microduck": {"default_pop_size": 250, "max_pop_size": LARGE_POP_MAX_SIZE, "crowd_shard_size": 8},
     "unitree_go2": {"max_pop_size": LARGE_POP_MAX_SIZE},
     "so101": {"max_pop_size": LARGE_POP_MAX_SIZE},
+    "snake": {"max_pop_size": LARGE_POP_MAX_SIZE},
     "image": {"max_pop_size": LARGE_POP_MAX_SIZE},
     "external": {"max_pop_size": LARGE_POP_MAX_SIZE},
 }
@@ -305,6 +327,7 @@ _ENV_VAR_OVERRIDES: tuple[tuple[str, str], ...] = (
     ("min_pop_size", "DET_MIN_POP_SIZE_{task}"),
     ("max_pop_size", "DET_MAX_POP_SIZE_{task}"),
     ("default_min_votes", "DET_MIN_VOTES_{task}"),
+    ("default_max_votes", "DET_MAX_VOTES_{task}"),
     ("default_elite_frac", "DET_ELITE_FRAC_{task}"),
     ("default_brood_size", "DET_BROOD_SIZE_{task}"),
     ("crowd_shard_threshold", "DET_CROWD_SHARD_THRESHOLD_{task}"),
@@ -332,60 +355,66 @@ _TRUST_FIELDS: tuple[tuple[str, str, float | None, float | None], ...] = (
 )
 
 
-def _coerce_bool(raw: object, default: bool) -> bool:
-    if isinstance(raw, bool):
-        return raw
-    text = str(raw).strip().lower()
-    if text in ("1", "true", "yes", "on"):
-        return True
-    if text in ("0", "false", "no", "off"):
-        return False
-    return default
+_BOOL_ENV_FIELDS = frozenset({
+    "enabled",
+    "crowd_contribute",
+    "sim_phase_enabled",
+    "default_auto_evolve",
+    "allow_server_video",
+    "lobby_default",
+})
+
+_INT_ENV_FIELD_BOUNDS: dict[str, tuple[int, int]] = {
+    "min_pop_size": (3, SYSTEM_MAX_POPULATION_SIZE),
+    "default_pop_size": (3, SYSTEM_MAX_POPULATION_SIZE),
+    "max_pop_size": (3, SYSTEM_MAX_POPULATION_SIZE),
+    "crowd_shard_threshold": (3, 1024),
+    "crowd_shard_size": (1, 256),
+    "default_min_votes": (0, 1024),
+    "default_brood_size": (1, 8),
+    "lobby_order": (0, 999),
+}
 
 
-def _coerce_int(raw: object, default: int, lo: int, hi: int) -> int:
+def _coerce_int(raw: object, fallback: int, lo: int, hi: int) -> int:
     try:
         value = int(str(raw).strip())
     except (TypeError, ValueError):
-        return default
-    return max(lo, min(hi, value))
+        return fallback
+    return int(clamp(value, lo, hi))
 
 
-def _coerce_field(raw: object, default: object, lo: float | None, hi: float | None) -> object:
-    if isinstance(default, bool):
-        return _coerce_bool(raw, default)
-    if isinstance(default, int):
-        if lo is not None and hi is not None:
-            return _coerce_int(raw, default, int(lo), int(hi))
+def _coerce_field(raw: object, fallback: object, lo: float | None, hi: float | None) -> object:
+    if isinstance(fallback, bool):
+        return parse_bool(raw, fallback)
+    if isinstance(fallback, int):
+        if exists(lo) and exists(hi):
+            return _coerce_int(raw, fallback, int(lo), int(hi))
         try:
             return int(str(raw).strip()) if isinstance(raw, str) else int(raw)  # type: ignore[arg-type]
         except (TypeError, ValueError):
-            return default
-    if isinstance(default, float):
+            return fallback
+    if isinstance(fallback, float):
         try:
             v = float(raw)  # type: ignore[arg-type]
-            return max(float(lo), min(float(hi), v)) if lo is not None and hi is not None else v
+            return float(clamp(v, float(lo), float(hi))) if exists(lo) and exists(hi) else v
         except (TypeError, ValueError):
-            return default
+            return fallback
     s = str(raw).strip().lower()
-    return s if s in _VALID_AGGS else default
+    return s if s in _VALID_AGGS else fallback
 
 
-def _coerce_env_value(field_name: str, raw: object, default: object) -> object:
-    """Validate one per-environment override, falling back to `default` on bad input."""
-    if raw is None:
-        return default
-    if field_name in ("enabled", "crowd_contribute", "sim_phase_enabled", "default_auto_evolve", "allow_server_video", "lobby_default"):
-        return _coerce_bool(raw, bool(default))
+def _coerce_env_value(field_name: str, raw: object, fallback: object) -> object:
+    """Validate one per-environment override, falling back to `fallback` on bad input."""
+    if not exists(raw):
+        return fallback
+    if field_name in _BOOL_ENV_FIELDS:
+        return parse_bool(raw, bool(fallback))
+    if bounds := _INT_ENV_FIELD_BOUNDS.get(field_name):
+        return _coerce_int(raw, int(fallback), bounds[0], bounds[1])  # type: ignore[arg-type]
     if field_name == "execution_policy":
         policy = str(raw).strip().lower()
-        return policy if policy in _VALID_POLICIES else default
-    if field_name in ("min_pop_size", "default_pop_size", "max_pop_size"):
-        return _coerce_int(raw, int(default), 3, SYSTEM_MAX_POPULATION_SIZE)
-    if field_name == "crowd_shard_threshold":
-        return _coerce_int(raw, int(default), 3, 1024)
-    if field_name == "crowd_shard_size":
-        return _coerce_int(raw, int(default), 1, 256)
+        return policy if policy in _VALID_POLICIES else fallback
     if field_name == "env_hyperparams":
         if isinstance(raw, dict):
             return {str(k): v for k, v in raw.items()}
@@ -396,25 +425,24 @@ def _coerce_env_value(field_name: str, raw: object, default: object) -> object:
                     return {str(k): v for k, v in parsed.items()}
             except ValueError:
                 pass
-        return default
-    if field_name == "default_min_votes":
-        return _coerce_int(raw, int(default), 0, 1024)
-    if field_name == "default_brood_size":
-        return _coerce_int(raw, int(default), 1, 8)
+        return fallback
+    if field_name == "default_max_votes":
+        text = str(raw).strip().lower()
+        if text in ("", "none", "null"):
+            return None
+        base = 20 if not exists(fallback) else int(fallback)  # type: ignore[arg-type]
+        return _coerce_int(raw, base, 1, 256)
     if field_name == "default_elite_frac":
         text = str(raw).strip().lower()
         if text in ("", "none", "null"):
             return None
         try:
-            value = float(text)
+            return float(clamp(float(text), 0.0, 0.5))
         except ValueError:
-            return default
-        return max(0.0, min(0.5, value))
-    if field_name == "lobby_order":
-        return _coerce_int(raw, int(default), 0, 999)
+            return fallback
     if field_name == "lobby_name":
-        return str(raw).strip()[:64] or default
-    return default
+        return str(raw).strip()[:64] or fallback
+    return fallback
 
 
 def build_config() -> CentralConfig:
@@ -434,9 +462,9 @@ def build_config() -> CentralConfig:
             loaded = {}
 
     if "large_pop" in loaded:
-        large_pop = _coerce_bool(loaded["large_pop"], False)
-    if (raw_lp := os.getenv("DET_LARGE_POP")) is not None and raw_lp.strip():
-        large_pop = _coerce_bool(raw_lp, large_pop)
+        large_pop = parse_bool(loaded["large_pop"], False)
+    if exists(raw_lp := os.getenv("DET_LARGE_POP")) and raw_lp.strip():
+        large_pop = parse_bool(raw_lp, large_pop)
 
     if large_pop:
         for tid, preset in _LARGE_POP_PRESET.items():

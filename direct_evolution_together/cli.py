@@ -278,42 +278,49 @@ def main() -> None:
             print(message)
             return
 
+    from direct_evolution_together._utils import clamp
+
     pop_size_override = args.population_size is not None
     raw_pop = args.population_size if pop_size_override else int(os.getenv("MUMMY_POP_SIZE", "30"))
-    pop_size = max(3, min(1024, raw_pop))
+    pop_size = int(clamp(raw_pop, 3, 1024))
     min_votes_override = args.min_votes is not None
-    countdown_ms = max(100, min(60000, args.countdown_ms))
-    max_votes = max(1, min(256, args.max_votes_per_user))
-    mut_sigma = max(0.05, min(1.0, float(args.mutation_sigma)))
-    elite_frac = max(0.0, min(0.5, float(args.elite_frac)))
-    crossover_rate = max(0.0, min(1.0, float(args.crossover_rate)))
-    brood_size = max(1, min(8, int(args.brood_size)))
+    countdown_ms = int(clamp(args.countdown_ms, 100, 60000))
+
     os.environ["MUMMY_WS_HOST"] = args.ws_host
     os.environ["MUMMY_WS_PORT"] = str(args.ws_port)
     if pop_size_override:
         os.environ["MUMMY_POP_SIZE"] = str(pop_size)
         os.environ["MUMMY_POP_SIZE_OVERRIDE"] = "1"
     if min_votes_override:
-        os.environ["MUMMY_MIN_VOTES"] = str(max(1, min(1024, args.min_votes)))
+        os.environ["MUMMY_MIN_VOTES"] = str(int(clamp(args.min_votes, 1, 1024)))
         os.environ["MUMMY_MIN_VOTES_OVERRIDE"] = "1"
-    os.environ["MUMMY_COUNTDOWN_MS"] = str(countdown_ms)
-    os.environ["MUMMY_MAX_VOTES"] = str(max_votes)
-    os.environ["MUMMY_MUT_SIGMA"] = f"{mut_sigma:.2f}"
-    os.environ["MUMMY_ELITE_FRAC"] = f"{elite_frac:.2f}"
-    os.environ["MUMMY_CROSSOVER_RATE"] = f"{crossover_rate:.2f}"
-    os.environ["MUMMY_BROOD_SIZE"] = str(brood_size)
-    os.environ["DET_NUM_ISLANDS"] = str(max(1, min(1024, int(args.num_islands))))
-    os.environ["DET_MIGRATION_INTERVAL"] = str(max(0, min(1000, int(args.migration_interval))))
-    os.environ["DET_MIGRATION_COUNT"] = str(max(0, min(256, int(args.migration_count))))
-    os.environ["DET_MIGRANT_SELECTION"] = str(args.migrant_selection).strip().lower()
-    os.environ["DET_MIGRANT_REPLACEMENT"] = str(args.migrant_replacement).strip().lower()
-    os.environ["DET_MIGRATION_TOPOLOGY"] = str(args.migration_topology).strip().lower()
-    os.environ["DET_MIGRATION_DIRECTION"] = str(args.migration_direction).strip().lower()
+
+    for env_key, raw_val, lo, hi, fmt in (
+        ("MUMMY_COUNTDOWN_MS", countdown_ms, 100, 60000, "d"),
+        ("MUMMY_MAX_VOTES", args.max_votes_per_user, 1, 256, "d"),
+        ("MUMMY_MUT_SIGMA", float(args.mutation_sigma), 0.05, 1.0, ".2f"),
+        ("MUMMY_ELITE_FRAC", float(args.elite_frac), 0.0, 0.5, ".2f"),
+        ("MUMMY_CROSSOVER_RATE", float(args.crossover_rate), 0.0, 1.0, ".2f"),
+        ("MUMMY_BROOD_SIZE", args.brood_size, 1, 8, "d"),
+        ("DET_NUM_ISLANDS", args.num_islands, 1, 1024, "d"),
+        ("DET_MIGRATION_INTERVAL", args.migration_interval, 0, 1000, "d"),
+        ("DET_MIGRATION_COUNT", args.migration_count, 0, 256, "d"),
+        ("DET_TARGET_RESEARCHERS_PER_ISLAND", args.target_researchers_per_island, 1, 64, "d"),
+        ("DET_MAX_HOT_ISLANDS", args.max_hot_islands, 1, 1024, "d"),
+    ):
+        clamped = clamp(raw_val, lo, hi)
+        os.environ[env_key] = f"{int(clamped):d}" if fmt == "d" else f"{float(clamped):{fmt}}"
+
+    for env_key, raw_str in (
+        ("DET_MIGRANT_SELECTION", args.migrant_selection),
+        ("DET_MIGRANT_REPLACEMENT", args.migrant_replacement),
+        ("DET_MIGRATION_TOPOLOGY", args.migration_topology),
+        ("DET_MIGRATION_DIRECTION", args.migration_direction),
+        ("DET_MIGRATION_MODE", args.migration_mode),
+        ("DET_SHARD_STRATEGY", args.shard_strategy),
+    ):
+        os.environ[env_key] = str(raw_str).strip().lower()
     os.environ["DET_MIGRATION_EDGES"] = str(args.migration_edges).strip()
-    os.environ["DET_MIGRATION_MODE"] = str(args.migration_mode).strip().lower()
-    os.environ["DET_SHARD_STRATEGY"] = str(args.shard_strategy).strip().lower()
-    os.environ["DET_TARGET_RESEARCHERS_PER_ISLAND"] = str(max(1, min(64, int(args.target_researchers_per_island))))
-    os.environ["DET_MAX_HOT_ISLANDS"] = str(max(1, min(1024, int(args.max_hot_islands))))
     if args.large_pop:
         os.environ["DET_LARGE_POP"] = "1"
     if args.admin_password:
@@ -328,7 +335,6 @@ def main() -> None:
     reload_config()
     importlib.reload(det_settings)
 
-    eff_pop_override = pop_size_override or det_settings.POPULATION_SIZE_OVERRIDE
     eff_min_votes = (
         det_settings.MIN_VOTES
         if (min_votes_override or det_settings.MIN_VOTES_EXPLICIT)
@@ -361,27 +367,9 @@ def main() -> None:
         if overrides:
             print(f"Local overrides active: {', '.join(overrides)}", flush=True)
         if use_noreload:
-            from direct_evolution_together.ws_bridge import start_ws_server
+            from direct_evolution_together.ws_bridge import start_ws_server_from_settings
 
-            start_ws_server(
-                host=args.ws_host,
-                port=args.ws_port,
-                pop_size=pop_size,
-                pop_size_override=eff_pop_override,
-                min_votes=eff_min_votes,
-                min_votes_override=min_votes_override or det_settings.MIN_VOTES_OVERRIDE,
-                countdown_ms=countdown_ms,
-                max_votes=max_votes,
-                mut_sigma=mut_sigma,
-                elite_frac=elite_frac,
-                crossover_rate=crossover_rate,
-                brood_size=brood_size,
-                admin_password=det_settings.ADMIN_PASSWORD,
-                evolve_token=det_settings.EVOLVE_NOW_TOKEN,
-                island_config=det_settings.DEFAULT_ISLAND_CONFIG,
-                max_hot_islands=det_settings.MAX_HOT_ISLANDS,
-                island_idle_evict_ms=det_settings.ISLAND_IDLE_EVICT_MS,
-            )
+            start_ws_server_from_settings(det_settings)
         if not args.no_browser:
             open_browser_when_ready(args.host, args.port)
 

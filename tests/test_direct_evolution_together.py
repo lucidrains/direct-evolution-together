@@ -180,6 +180,7 @@ def test_e2e_chat_persistence_cursor_and_evolution():
                 "Galaxy",
                 "Creature",
                 "Lunar Lander",
+                "Snake",
                 "Microduck",
                 "Unitree Go2",
                 "SO-102 Arm",
@@ -1232,6 +1233,7 @@ def test_control_room_api_ws_quorum_zero_elitism_and_resume(client):
                 "Galaxy",
                 "Creature",
                 "Lunar Lander",
+                "Snake",
                 "Microduck",
                 "Unitree Go2",
                 "SO-102 Arm",
@@ -1531,15 +1533,16 @@ def test_nginx_conf_handles_media_and_compression_for_subpath_and_root():
     assert ws_app["instances"] == 1
     assert ws_app["env"]["MUMMY_WS_PORT"] == "8001"
 
-    pm2_restart = fabfile._bash_supervisor_restart_snippet(base_cfg, write_config=True)
-    assert "systemctl disable --now direct-evolution-together-ws direct-evolution-together-uvicorn" in pm2_restart
+    pm2_config = fabfile._step_supervisor_config(base_cfg)
+    pm2_restart = fabfile._step_supervisor_restart(base_cfg)
+    assert "systemctl disable --now direct-evolution-together-ws direct-evolution-together-uvicorn" in pm2_config
     assert "pm2 startOrRestart /srv/det/ecosystem.config.cjs --update-env" in pm2_restart
 
     systemd_cfg = fabfile.DeployConfig(**{**base_cfg.__dict__, "process_manager": "systemd"})
-    sys_restart = fabfile._bash_supervisor_restart_snippet(systemd_cfg, write_config=True)
+    sys_restart = fabfile._step_supervisor_restart(systemd_cfg)
     assert "systemctl restart direct-evolution-together-ws direct-evolution-together-uvicorn" in sys_restart
 
-    health_snip = fabfile._bash_health_check_snippet(base_cfg)
+    health_snip = fabfile._step_health(base_cfg)
     assert "http://127.0.0.1:8001/health" in health_snip
     assert "http://127.0.0.1:8000/health/" in health_snip
     assert not list(fabfile.REPO_ROOT.glob("ecosystem.config.*"))
@@ -3110,11 +3113,12 @@ def test_so101_arm_scene_assets_populora_and_wasm_worker(client, tmp_path):
     upgraded_json, changed = _ensure_lobby_default_goals(partial_lobby, default_pop_size=8, default_max_votes=20)
     assert changed is True
     upgraded_names = [g["name"] for g in json.loads(upgraded_json)["goals"]]
-    assert upgraded_names[:7] == [
+    assert upgraded_names[:8] == [
         "Butterfly",
         "Galaxy",
         "Creature",
         "Lunar Lander",
+        "Snake",
         "Microduck",
         "Unitree Go2",
         "SO-102 Arm",
@@ -3303,7 +3307,7 @@ def test_lazy_active_tab_ws_loading_and_compact_crowd_wire(client):
     with _ws_server(seed=True) as port:
         mummy_ws.set_round_config(2, 80)
         with (
-            connect(f"ws://127.0.0.1:{port}/ws/chat/lobby/?username=eager") as ws_eager,
+            connect(f"ws://127.0.0.1:{port}/ws/chat/lobby/?username=eager", max_size=8 * 1024 * 1024) as ws_eager,
             connect(f"ws://127.0.0.1:{port}/ws/chat/lobby/?username=lazy_def&lazy=1") as ws_lazy,
             connect(f"ws://127.0.0.1:{port}/ws/chat/lobby/?username=lazy_bfly&lazy=1&focus=Butterfly") as ws_bfly,
         ):
@@ -4057,9 +4061,9 @@ def test_client_asset_registry_and_lazy_wire_optimization(client, tmp_path):
 
     lean_raw = json.dumps(get_lean_task_specs_payload())
     full_raw = json.dumps(get_task_specs_payload())
-    assert len(lean_raw) < 11_000
+    assert len(lean_raw) < 14_000
     assert len(full_raw) > 22_000
-    assert len(lean_raw) < len(full_raw) * 0.4
+    assert len(lean_raw) < len(full_raw) * 0.45
 
     lean_m = re.search(
         r'<script id="det-task-specs" type="application/json">(.*?)</script>',
@@ -4068,7 +4072,7 @@ def test_client_asset_registry_and_lazy_wire_optimization(client, tmp_path):
     )
     assert lean_m is not None
     embedded_specs = json.loads(lean_m.group(1))
-    assert set(embedded_specs.keys()) >= {"image", "lunarlander", "cartpole", "halfcheetah", "microduck", "unitree_go2", "so101"}
+    assert set(embedded_specs.keys()) >= {"image", "lunarlander", "snake", "cartpole", "halfcheetah", "microduck", "unitree_go2", "so101"}
     for tid, spec in embedded_specs.items():
         assert spec.get("is_lean") is True, f"{tid} embedded spec should be lean"
         assert "policy_spec" not in spec
@@ -4271,7 +4275,7 @@ const taskSpecs = {json.dumps(embedded_specs)};
                     hist_ul = msg
 
             assert seen_order.index("evolution_state") < seen_order.index("history")
-            assert len(raw_ul) < 8_500
+            assert len(raw_ul) < 9_800
             assert wire_ul < 2_500
             assert len(raw_eager) / max(1, len(raw_ul)) > 120.0
 
@@ -5953,5 +5957,459 @@ console.log(JSON.stringify({{
     assert "l1" in node_out["matrices"][1]
     assert "head" in node_out["matrices"][2]
     assert node_out["edgeCount"] > 0
+
+
+@pytest.mark.django_db(transaction=True)
+def test_snake_js_python_parity_evolution_and_video(client, tmp_path, settings):
+    """Verify faithful 4x4 Snake parity (Python vs browser JS worker), PopuLoRA evolution, API/MP4, & network_viz."""
+    from pathlib import Path
+    import subprocess
+    from direct_evolution_together.config import get_config
+    from direct_evolution_together.environments import (
+        SNAKE_EVAL_SEEDS,
+        SNAKE_GRID_SIZE,
+        SNAKE_MAX_STEPS,
+        SNAKE_OBS_DIM,
+        SNAKE_POLICY_SPEC,
+        create_task_population,
+        evaluate_control_genome,
+        evaluate_populora_genome,
+        get_task_spec,
+        get_task_specs_payload,
+        render_snake_ascii,
+        render_task_media,
+        snake_heuristic,
+        snake_rollout,
+    )
+    from direct_evolution_together.populora_engine import (
+        evolve_populora_population,
+        get_or_create_base_model,
+    )
+
+    # 1. Lobby & centralized defaults: Snake has pop=32, min_votes=32, max_votes=32
+    lobby_specs = get_config().get_lobby_goal_specs()
+    snake_entry = next((s for s in lobby_specs if s[1] == "snake"), None)
+    assert snake_entry == ("Snake", "snake", 32)
+    s_spec = get_task_spec("snake")
+    assert s_spec.genome_kind == "populora"
+    assert s_spec.continuous is False
+    assert s_spec.obs_dim == SNAKE_OBS_DIM == 52
+    assert s_spec.action_dim == 4
+    assert s_spec.default_pop_size == 32
+    assert s_spec.default_min_votes == 32
+    assert s_spec.default_max_votes == 32
+    assert s_spec.default_elite_frac == 0.25
+    assert s_spec.max_steps == SNAKE_MAX_STEPS == 40
+    assert s_spec.crowd_shard_threshold == 64
+
+    # 2. Exact Python <-> Browser JS parity on greedy heuristic AND PopuLoRA WeightOnlyMLP + nudges
+    py_heur0 = snake_rollout(snake_heuristic, seed=0, max_steps=SNAKE_MAX_STEPS)
+    assert py_heur0["apples"] >= 3
+    assert py_heur0["return"] > 0.0
+    ascii_art = render_snake_ascii(py_heur0)
+    assert f"Snake {SNAKE_GRID_SIZE}x{SNAKE_GRID_SIZE}" in ascii_art and "H" in ascii_art
+
+    torch.manual_seed(23)
+    pop = create_task_population("snake", 6)
+    genome = pop[0]
+    _, _, base_model_payload = get_or_create_base_model(
+        SNAKE_POLICY_SPEC, base_seed=int(genome["base_seed"]), base_hash=str(genome["base_hash"])
+    )
+    py_ro0 = snake_rollout(genome, seed=0)
+    py_ro_apple = snake_rollout(genome, seed=1, nudge="apple")
+    py_ro_left = snake_rollout(genome, seed=2, nudge="left")
+    py_ev = evaluate_control_genome("snake", genome, seeds=SNAKE_EVAL_SEEDS)
+    py_pop_ev = evaluate_populora_genome("snake", genome, seeds=SNAKE_EVAL_SEEDS)
+    assert abs(py_pop_ev["summary"]["return"] - py_ev["return"]) < 1e-6
+    assert py_pop_ev["summary"]["mean_apples"] == py_ev["mean_apples"]
+
+    repo_root = Path(__file__).resolve().parent.parent
+    sr_path = str(repo_root / "direct_evolution_together/frontend/snake_renderer.js")
+    worker_path = str(repo_root / "direct_evolution_together/frontend/sim_worker.js")
+    nv_path = str(repo_root / "direct_evolution_together/frontend/network_viz.js")
+    js_script = (
+        "const fs = require('fs');\n"
+        "const vm = require('vm');\n"
+        f"const sr = require({json.dumps(sr_path)});\n"
+        f"const nv = require({json.dumps(nv_path)});\n"
+        f"const workerSrc = fs.readFileSync({json.dumps(worker_path)}, 'utf8');\n"
+        "const sandbox = {\n"
+        "  console, Math, Float32Array, Float64Array, Int32Array, Uint8Array, Uint32Array, Map, Set, Array, Object, Number, String, Boolean, JSON, Error, Promise, URL,\n"
+        "  atob: (s) => Buffer.from(s, 'base64').toString('binary'),\n"
+        "  importScripts: () => {},\n"
+        "  self: { location: { href: 'http://localhost/' }, addEventListener: () => {}, postMessage: () => {}, DetSnakeRenderer: sr },\n"
+        "};\n"
+        "vm.createContext(sandbox);\n"
+        "vm.runInContext(workerSrc, sandbox);\n"
+        "sandbox.snakeRendererLoaded = true;\n"
+        f"const g = {json.dumps(genome)};\n"
+        f"const bm = {json.dumps(base_model_payload)};\n"
+        f"const sSpec = {json.dumps(get_task_specs_payload()['snake'])};\n"
+        "(async () => {\n"
+        "  const heur0 = sr.snakeRolloutSim(sr.snakeHeuristic, { seed: 0, maxSteps: 40 });\n"
+        "  const ro0 = await sandbox.snakeRollout(g, 0, null, null, true, true, bm);\n"
+        "  const roApple = await sandbox.snakeRollout(g, 1, null, 'apple', false, true, bm);\n"
+        "  const roLeft = await sandbox.snakeRollout(g, 2, null, 'left', false, true, bm);\n"
+        "  const ev = await sandbox.evaluateSnake(g, [0, 1, 2, 3], bm);\n"
+        "  const graph = nv.buildGraphModel(g, sSpec);\n"
+        "  console.log(JSON.stringify({\n"
+        "    heur0: { steps: heur0.steps, apples: heur0.apples, ret: heur0.return, outcome: heur0.outcome, frames: heur0.frames },\n"
+        "    ro0: { steps: ro0.steps, apples: ro0.apples, ret: ro0.return, outcome: ro0.outcome, frames: ro0.frames, actSteps: ro0.stepActivations.length },\n"
+        "    roApple: { steps: roApple.steps, apples: roApple.apples, ret: roApple.return, outcome: roApple.outcome, frames: roApple.frames },\n"
+        "    roLeft: { steps: roLeft.steps, apples: roLeft.apples, ret: roLeft.return, outcome: roLeft.outcome },\n"
+        "    ev: ev.summary,\n"
+        "    graphMats: graph.matrices.map((m) => m.title),\n"
+        "  }));\n"
+        "})().catch((e) => { console.error(e); process.exit(1); });\n"
+    )
+    js_out = json.loads(subprocess.check_output(["node", "-e", js_script], text=True))
+    assert js_out["heur0"]["steps"] == py_heur0["steps"]
+    assert js_out["heur0"]["apples"] == py_heur0["apples"]
+    assert js_out["heur0"]["ret"] == py_heur0["return"]
+    assert js_out["heur0"]["frames"] == py_heur0["frames"]
+
+    assert js_out["ro0"]["steps"] == py_ro0["steps"]
+    assert js_out["ro0"]["apples"] == py_ro0["apples"]
+    assert js_out["ro0"]["ret"] == py_ro0["return"]
+    assert js_out["ro0"]["outcome"] == py_ro0["outcome"]
+    assert js_out["ro0"]["frames"] == py_ro0["frames"]
+    assert js_out["ro0"]["actSteps"] == py_ro0["steps"]
+
+    assert js_out["roApple"]["steps"] == py_ro_apple["steps"]
+    assert js_out["roApple"]["ret"] == py_ro_apple["return"]
+    assert js_out["roApple"]["frames"] == py_ro_apple["frames"]
+    assert js_out["roLeft"]["steps"] == py_ro_left["steps"]
+    assert js_out["roLeft"]["ret"] == py_ro_left["return"]
+    assert js_out["ev"]["return"] == py_ev["return"]
+    assert js_out["ev"]["mean_apples"] == py_ev["mean_apples"]
+    assert len(js_out["graphMats"]) == 3
+
+    # 3. PopuLoRA evolution with crowd evals + human votes + AURORA DNS runs cleanly
+    eval_map = {}
+    for g_item in pop:
+        ev_item = evaluate_populora_genome("snake", g_item, seeds=SNAKE_EVAL_SEEDS, include_replay=False)
+        eval_map[str(g_item["hash"])] = ev_item
+    next_pop, _top = evolve_populora_population(
+        room="test-snake-evo",
+        goal="Snake",
+        task_id="snake",
+        generation=0,
+        policy_spec=SNAKE_POLICY_SPEC,
+        genome_dicts=pop,
+        scores=[2, 1, 0, -1, 0, 1],
+        up_counts=[2, 1, 0, 0, 0, 1],
+        eval_by_hash=eval_map,
+        pop_size=6,
+        elite_frac=0.25,
+        max_horizon=SNAKE_MAX_STEPS,
+    )
+    assert len(next_pop) == 6
+    assert all(g["kind"] == "populora" and g["task"] == "snake" for g in next_pop)
+
+    # 4. Server rollout API, batch eval API, base model API, lazy MP4 render, asset & HTML exposure
+    sr_resp = client.get("/assets/snake_renderer.js")
+    assert sr_resp.status_code == 200 and b"DetSnakeRenderer" in sr_resp.content
+
+    bm_resp = client.get("/api/sim/base-model/?task=snake")
+    assert bm_resp.status_code == 200
+    bm_json = bm_resp.json()
+    assert bm_json["ok"] is True and bm_json["obs_dim"] == 52 and bm_json["action_dist"] == "categorical"
+
+    ro_resp = client.post(
+        "/api/sim/rollout/",
+        data=json.dumps({"task": "snake", "genome": genome, "seed": 1, "nudge": "apple"}),
+        content_type="application/json",
+    )
+    assert ro_resp.status_code == 200
+    assert ro_resp.json()["rollout"]["frames"] == py_ro_apple["frames"]
+
+    ev_resp = client.post(
+        "/api/sim/eval-batch/",
+        data=json.dumps({"task": "snake", "genomes": [genome], "seeds": [0, 1, 2, 3]}),
+        content_type="application/json",
+    )
+    assert ev_resp.status_code == 200
+    assert ev_resp.json()["items"][0]["summary"]["return"] == py_ev["return"]
+
+    media_root = tmp_path / "media"
+    settings.MEDIA_ROOT = media_root
+    media = render_task_media("snake", genome, seed=0, media_root=media_root)
+    assert (media_root / media["mp4_rel"]).stat().st_size > 1000
+    assert (media_root / media["png_rel"]).stat().st_size > 500
+
+    html = client.get("/").content.decode("utf-8")
+    assert "snake_renderer.js" in html
+    assert "Snake (4" in html
+    assert "snakeSharedSeedEnabled" in html
+
+    # 5. Per-generation rotating seeds + shared_seed=True vs shared_seed=False (Python <-> JS parity)
+    from direct_evolution_together.environments import (
+        snake_effective_seeds_for_genome,
+        snake_eval_seeds_for_generation,
+        snake_individual_seed_offset,
+        snake_shared_seed_enabled,
+    )
+
+    assert snake_eval_seeds_for_generation(0) == (0, 1, 2, 3)
+    assert snake_eval_seeds_for_generation(1) == (4, 5, 6, 7)
+    assert snake_eval_seeds_for_generation(2) == (8, 9, 10, 11)
+    assert snake_shared_seed_enabled(None) is True
+    assert snake_shared_seed_enabled({"shared_seed": True}) is True
+    assert snake_shared_seed_enabled({"shared_seed": False}) is False
+
+    g_a, g_b = pop[0], pop[1]
+    assert g_a["uuid"] != g_b["uuid"]
+    # shared_seed=True: both share generation seeds
+    assert snake_effective_seeds_for_genome((4, 5, 6, 7), g_a, {"shared_seed": True}) == (4, 5, 6, 7)
+    assert snake_effective_seeds_for_genome((4, 5, 6, 7), g_b, {"shared_seed": True}) == (4, 5, 6, 7)
+    # shared_seed=False: each gets its own distinct deterministic seeds in the same gen AND rotates across gens
+    seeds_a_g0 = snake_effective_seeds_for_genome((0, 1, 2, 3), g_a, {"shared_seed": False})
+    seeds_b_g0 = snake_effective_seeds_for_genome((0, 1, 2, 3), g_b, {"shared_seed": False})
+    seeds_a_g1 = snake_effective_seeds_for_genome((4, 5, 6, 7), g_a, {"shared_seed": False})
+    assert seeds_a_g0 != seeds_b_g0
+    assert seeds_a_g1 == tuple(s + 4 for s in seeds_a_g0)
+    # respect_shared_seed=False (e.g. held-out test) keeps pinned seeds intact
+    assert snake_effective_seeds_for_genome((100, 101), g_a, {"shared_seed": False}, respect_shared_seed=False) == (100, 101)
+
+    # Verify JS DetSnakeRenderer computes identical per-individual offsets & effective seeds
+    js_seed_script = f"""
+    const sr = require({json.dumps(sr_path)});
+    const gA = {json.dumps({'uuid': g_a['uuid'], 'id': g_a['id']})};
+    const gB = {json.dumps({'uuid': g_b['uuid'], 'id': g_b['id']})};
+    console.log(JSON.stringify({{
+      gen1: sr.snakeEvalSeedsForGeneration(1),
+      offA: sr.snakeIndividualSeedOffset(gA),
+      offB: sr.snakeIndividualSeedOffset(gB),
+      sharedA: sr.snakeEvalSeedsForGenome([4,5,6,7], gA, {{ shared_seed: true }}),
+      indivA0: sr.snakeEvalSeedsForGenome([0,1,2,3], gA, {{ shared_seed: false }}),
+      indivB0: sr.snakeEvalSeedsForGenome([0,1,2,3], gB, {{ shared_seed: false }}),
+      indivA1: sr.snakeEvalSeedsForGenome([4,5,6,7], gA, {{ shared_seed: false }}),
+      pinnedA: sr.snakeEvalSeedsForGenome([100,101], gA, {{ shared_seed: false }}, false),
+    }}));
+    """
+    js_seeds_out = json.loads(subprocess.check_output(["node", "-e", js_seed_script], text=True))
+    assert js_seeds_out["gen1"] == [4, 5, 6, 7]
+    assert js_seeds_out["offA"] == snake_individual_seed_offset(g_a)
+    assert js_seeds_out["offB"] == snake_individual_seed_offset(g_b)
+    assert js_seeds_out["sharedA"] == [4, 5, 6, 7]
+    assert tuple(js_seeds_out["indivA0"]) == seeds_a_g0
+    assert tuple(js_seeds_out["indivB0"]) == seeds_b_g0
+    assert tuple(js_seeds_out["indivA1"]) == seeds_a_g1
+    assert js_seeds_out["pinnedA"] == [100, 101]
+
+    # Server eval-batch honors shared_seed=False per individual
+    ev_indiv_resp = client.post(
+        "/api/sim/eval-batch/",
+        data=json.dumps({
+            "task": "snake",
+            "genomes": [g_a, g_b],
+            "seeds": [4, 5, 6, 7],
+            "env_params": {"shared_seed": False},
+        }),
+        content_type="application/json",
+    )
+    assert ev_indiv_resp.status_code == 200
+    ev_indiv_items = ev_indiv_resp.json()["items"]
+    assert tuple(ev_indiv_items[0]["summary"]["seeds"]) == seeds_a_g1
+    assert tuple(ev_indiv_items[1]["summary"]["seeds"]) == snake_effective_seeds_for_genome((4, 5, 6, 7), g_b, {"shared_seed": False})
+
+    # Private Snake room persists env_params.shared_seed=False cleanly
+    priv_indiv = client.post(
+        "/api/rooms/",
+        data=json.dumps({
+            "name": "Snake Per-Indiv Seeds",
+            "task": "snake",
+            "env_params": {"shared_seed": False},
+        }),
+        content_type="application/json",
+    )
+    assert priv_indiv.status_code == 200
+    assert priv_indiv.json()["env_params"]["shared_seed"] is False
+
+
+@pytest.mark.django_db(transaction=True)
+def test_snake_room_32_pop_32_votes_per_user_and_32_required_e2e(client, settings):
+    """Verify production-like settings (MUMMY_POP_SIZE=30, MUMMY_MIN_VOTES=20, MUMMY_MAX_VOTES=20)
+    still give Snake rooms population=32, max_votes_per_user=32, min_votes=32, and let one user cast all 32 votes."""
+    from direct_evolution_together.models import RoomEvolutionState
+
+    # Mirror production .env defaults: MUMMY_POP_SIZE=30, MUMMY_MIN_VOTES=20, MUMMY_MAX_VOTES=20
+    settings.POPULATION_SIZE = 30
+    settings.POPULATION_SIZE_OVERRIDE = False
+    settings.MIN_VOTES = 20
+    settings.MIN_VOTES_EXPLICIT = True
+    settings.MIN_VOTES_OVERRIDE = False
+    settings.MAX_VOTES_PER_USER = 20
+
+    # 1. Existing legacy lobby state with max_votes_per_user=20 gets Snake seeded with 32/32/32
+    legacy_lobby = json.dumps({
+        "default_params": {
+            "max_votes_per_user": 20,
+            "min_votes": 20,
+            "mut_sigma": 0.35,
+            "elite_frac": 0.10,
+            "crossover_rate": 0.75,
+            "brood_size": 1,
+        },
+        "goals": [
+            {
+                "name": "Butterfly",
+                "task": "image",
+                "generation": 0,
+                "genomes": [],
+                "lineage": [],
+                "params": {"max_votes_per_user": 20, "min_votes": 0},
+            }
+        ],
+    })
+    updated_lobby_json, lobby_changed = ws_bridge._ensure_lobby_default_goals(
+        legacy_lobby, default_pop_size=None, default_max_votes=20
+    )
+    assert lobby_changed is True
+    lobby_doc = json.loads(updated_lobby_json)
+    snake_lobby = next(g for g in lobby_doc["goals"] if g["name"] == "Snake")
+    assert snake_lobby["task"] == "snake"
+    assert len(snake_lobby["genomes"]) == 32
+    assert snake_lobby["params"]["min_votes"] == 32
+    assert snake_lobby["params"]["max_votes_per_user"] == 32
+
+    # 2. Private Snake room via /api/rooms/ defaults to 32/32/32 AND accepts explicit 32/32/32
+    with _ws_server(
+        seed=True,
+        pop_size=30,
+        pop_size_override=False,
+        min_votes=20,
+        min_votes_override=False,
+        countdown_ms=150,
+        max_votes=20,
+    ) as port:
+        settings.WS_PORT = port
+
+        # Default private Snake room (omitting pop/min_votes/max_votes_per_user)
+        def_resp = client.post(
+            "/api/rooms/",
+            data=json.dumps({"name": "Snake Defaults", "task": "snake"}),
+            content_type="application/json",
+        )
+        assert def_resp.status_code == 200
+        def_slug = def_resp.json()["slug"]
+        assert def_resp.json()["population_size"] == 32
+        def_state = json.loads(RoomEvolutionState.objects.get(room=def_slug).state_json)
+        assert len(def_state["goals"][0]["genomes"]) == 32
+        assert def_state["goals"][0]["params"]["min_votes"] == 32
+        assert def_state["goals"][0]["params"]["max_votes_per_user"] == 32
+
+        # Explicit 32-pop / 32-max-votes / 32-required Snake room
+        room_resp = client.post(
+            "/api/rooms/",
+            data=json.dumps({
+                "name": "Snake 32 Arena",
+                "task": "snake",
+                "population_size": 32,
+                "min_votes": 32,
+                "max_votes_per_user": 32,
+            }),
+            content_type="application/json",
+        )
+        assert room_resp.status_code == 200
+        rdata = room_resp.json()
+        slug = rdata["slug"]
+        goal_name = rdata["goal"]
+        assert rdata["population_size"] == 32
+
+        persisted = json.loads(RoomEvolutionState.objects.get(room=slug).state_json)
+        genomes = persisted["goals"][0]["genomes"]
+        assert len(genomes) == 32
+        crowd_items = [
+            {
+                "hash": g["hash"],
+                "summary": {
+                    "primary_value": float(i) * 0.25,
+                    "return": float(i) * 0.25,
+                    "mean_apples": round(float(i) * 0.25, 1),
+                    "badge_text": f"+{i * 0.25:.1f} · {i * 0.25:.1f}a",
+                    "primary_display": f"+{i * 0.25:.1f} ({i * 0.25:.1f} apples)",
+                    "tier": "mid" if i >= 16 else "",
+                },
+                "traj_sample": [[0.0, 0.0, 1.0, 1.0, 0.25, 0.25, 0.125, 0.3333]],
+            }
+            for i, g in enumerate(genomes)
+        ]
+
+        # 3. Single WebSocket user joins, submits crowd sims, then casts all 32 votes (0 throttles, countdown on #32)
+        uri = f"ws://127.0.0.1:{port}/ws/chat/{slug}/?username=alice"
+        with connect(uri, max_size=8 * 1024 * 1024) as ws:
+            init_state = _recv_until(ws, "evolution_state")
+            g0 = next(g for g in init_state["goals"] if g["name"] == goal_name)
+            assert g0["task"] == "snake"
+            assert len(g0["genomes"]) == 32
+            assert g0["min_votes"] == 32
+            assert g0["max_votes_per_user"] == 32
+            assert g0["phase"] == "simulating"
+
+            # Solo connected peer completes all 32 simulations -> transitions phase to voting
+            res_post = client.post(
+                f"/api/rooms/{slug}/crowd/results/",
+                data=json.dumps({
+                    "goal": goal_name,
+                    "generation": 0,
+                    "peer_id": "snake_peer_1",
+                    "results": crowd_items,
+                }),
+                content_type="application/json",
+            )
+            assert res_post.status_code == 200
+            assert res_post.json()["completed_count"] == 32
+            assert res_post.json()["phase"] == "voting"
+
+            phase_msg = _recv_until(ws, "votes_updated")
+            assert phase_msg["phase"] == "voting"
+            assert phase_msg["min_votes"] == 32
+            assert phase_msg["max_votes_per_user"] == 32
+
+            # Cast 31 votes: must NOT trigger countdown and must NOT throttle
+            last_vu = None
+            for idx in range(31):
+                ws.send(json.dumps({
+                    "type": "cast_vote",
+                    "goal": goal_name,
+                    "index": idx,
+                    "vote": 1 if idx % 2 == 0 else -1,
+                    "generation": 0,
+                }))
+                msg = _decode_ws_message(ws.recv(timeout=5.0))
+                assert msg["type"] != "vote_throttled", f"Unexpected throttle on vote {idx + 1}: {msg}"
+                if msg["type"] == "votes_updated":
+                    last_vu = msg
+                else:
+                    last_vu = _recv_until(ws, "votes_updated")
+            assert last_vu is not None
+            assert last_vu["total_votes"] == 31
+            assert last_vu["min_votes"] == 32
+            assert last_vu["max_votes_per_user"] == 32
+            assert last_vu["countdown_ms"] == 0
+
+            # Cast 32nd vote: reaches 32/32 and triggers countdown -> evolves to Gen 1
+            ws.send(json.dumps({
+                "type": "cast_vote",
+                "goal": goal_name,
+                "index": 31,
+                "vote": 1,
+                "generation": 0,
+            }))
+            vu32 = _recv_until(ws, "votes_updated")
+            assert vu32["total_votes"] == 32
+            assert vu32["min_votes"] == 32
+            assert vu32["max_votes_per_user"] == 32
+            assert vu32["countdown_ms"] > 0
+
+            evolved_msg = _recv_until(ws, "goal_updated", timeout=15.0)
+            evolved = evolved_msg["goal"]
+            assert evolved["name"] == goal_name
+            assert evolved["generation"] == 1
+            assert len(evolved["genomes"]) == 32
+            assert evolved["min_votes"] == 32
+            assert evolved["max_votes_per_user"] == 32
+
 
 

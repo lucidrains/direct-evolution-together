@@ -3362,6 +3362,7 @@
                 <select id="empty-task-select" class="task-select" style="flex:0 0 215px;" aria-label="Environment">
                   <option value="image" {% if initial_task == "image" %}selected{% endif %}>Image (Picbreeder)</option>
                   <option value="lunarlander" {% if initial_task == "lunarlander" %}selected{% endif %}>LunarLander-v3 (Box2D · PopuLoRA)</option>
+                  <option value="snake" {% if initial_task == "snake" %}selected{% endif %}>Snake (4&times;4 Grid · PopuLoRA)</option>
                   <option value="microduck" {% if initial_task == "microduck" %}selected{% endif %}>Microduck (Biped Gait · PopuLoRA)</option>
                   <option value="unitree_go2" {% if initial_task == "unitree_go2" %}selected{% endif %}>Unitree Go2 (3D Quadruped · PopuLoRA)</option>
                   <option value="so101" {% if initial_task == "so101" %}selected{% endif %}>SO-101 Arm (Cube Pick &amp; Lift · PopuLoRA)</option>
@@ -3833,6 +3834,7 @@
           <select id="new-room-task" class="task-select">
             <option value="image">Image (Picbreeder CPPN)</option>
             <option value="lunarlander">LunarLander-v3 (Box2D · PopuLoRA)</option>
+            <option value="snake">Snake (4&times;4 Grid · PopuLoRA)</option>
             <option value="microduck">Microduck (Biped Gait · PopuLoRA)</option>
             <option value="unitree_go2">Unitree Go2 (3D Quadruped · PopuLoRA)</option>
             <option value="so101">SO-101 Arm (Cube Pick &amp; Lift · PopuLoRA)</option>
@@ -4014,6 +4016,7 @@
         cppnCore: `${basePath}/assets/cppn_core.js?v=${assetVer}`,
         cheetahRenderer: `${basePath}/assets/cheetah_renderer.js?v=${assetVer}`,
         lunarRenderer: `${basePath}/assets/lunar_renderer.js?v=${assetVer}`,
+        snakeRenderer: `${basePath}/assets/snake_renderer.js?v=${assetVer}`,
         sceneCache: `${basePath}/assets/scene_cache.js?v=${assetVer}`,
         mujocoGl: `${basePath}/assets/mujoco_gl.js?v=${assetVer}`,
         networkViz: `${basePath}/assets/network_viz.js?v=${assetVer}`,
@@ -4333,37 +4336,21 @@
         }), { url });
       }
 
-      function ensureCppnCore() {
-        if (window.DetCppnCore) {
-          DetClientAssets.markLoaded("scripts", "cppnCore", { url: ASSET_URLS.cppnCore, value: true });
-          return Promise.resolve(true);
-        }
-        return ensureAssetScript(ASSET_URLS.cppnCore, "cppnCore");
+      function makeGlobalScriptLoader(globalName, assetKey) {
+        return function () {
+          if (window[globalName]) {
+            DetClientAssets.markLoaded("scripts", assetKey, { url: ASSET_URLS[assetKey], value: true });
+            return Promise.resolve(true);
+          }
+          return ensureAssetScript(ASSET_URLS[assetKey], assetKey);
+        };
       }
 
-      function ensureCheetahRenderer() {
-        if (window.DetCheetahRenderer) {
-          DetClientAssets.markLoaded("scripts", "cheetahRenderer", { url: ASSET_URLS.cheetahRenderer, value: true });
-          return Promise.resolve(true);
-        }
-        return ensureAssetScript(ASSET_URLS.cheetahRenderer, "cheetahRenderer");
-      }
-
-      function ensureLunarRenderer() {
-        if (window.DetLunarRenderer) {
-          DetClientAssets.markLoaded("scripts", "lunarRenderer", { url: ASSET_URLS.lunarRenderer, value: true });
-          return Promise.resolve(true);
-        }
-        return ensureAssetScript(ASSET_URLS.lunarRenderer, "lunarRenderer");
-      }
-
-      function ensureSceneCache() {
-        if (window.DetSceneCache) {
-          DetClientAssets.markLoaded("scripts", "sceneCache", { url: ASSET_URLS.sceneCache, value: true });
-          return Promise.resolve(true);
-        }
-        return ensureAssetScript(ASSET_URLS.sceneCache, "sceneCache");
-      }
+      const ensureCppnCore = makeGlobalScriptLoader("DetCppnCore", "cppnCore");
+      const ensureCheetahRenderer = makeGlobalScriptLoader("DetCheetahRenderer", "cheetahRenderer");
+      const ensureLunarRenderer = makeGlobalScriptLoader("DetLunarRenderer", "lunarRenderer");
+      const ensureSnakeRenderer = makeGlobalScriptLoader("DetSnakeRenderer", "snakeRenderer");
+      const ensureSceneCache = makeGlobalScriptLoader("DetSceneCache", "sceneCache");
 
       function ensureNetworkViz() {
         if (window.DetNetworkViz) {
@@ -4694,10 +4681,53 @@
         return [s0, s0 + 1, s0 + 2];
       }
 
+      function snakeEvalSeedsForGen(gen) {
+        const s0 = (Math.max(0, Number(gen) || 0) * 4) % 1024;
+        return [s0, s0 + 1, s0 + 2, s0 + 3];
+      }
+
+      function snakeSharedSeedEnabled(envParams = null) {
+        if (!envParams || typeof envParams !== "object" || envParams.shared_seed === undefined || envParams.shared_seed === null) {
+          return true;
+        }
+        if (typeof envParams.shared_seed === "boolean") return envParams.shared_seed;
+        const s = String(envParams.shared_seed).trim().toLowerCase();
+        return !(s === "0" || s === "false" || s === "no" || s === "off");
+      }
+
+      function snakeIndividualSeedOffset(genome) {
+        if (!genome || typeof genome !== "object") return 0;
+        const rawUuid = String(genome.uuid || "").trim();
+        if (rawUuid && /^[0-9a-fA-F]+/.test(rawUuid)) {
+          const parsed = parseInt(rawUuid.slice(0, 8), 16);
+          if (Number.isFinite(parsed)) {
+            return ((parsed >>> 0) & 0xfff) * 4;
+          }
+        }
+        if (genome.id !== undefined && genome.id !== null) {
+          const n = Math.abs(parseInt(genome.id, 10));
+          if (Number.isFinite(n)) return (n & 0xfff) * 4;
+        }
+        return 0;
+      }
+
+      function effectiveSeedsForGenome(taskId, baseSeeds, genome, envParams = null, respectSharedSeed = true) {
+        const seeds = Array.isArray(baseSeeds) && baseSeeds.length ? baseSeeds.map((s) => Number(s) | 0) : [0, 1];
+        if (taskId === "snake" && respectSharedSeed && !snakeSharedSeedEnabled(envParams)) {
+          const off = snakeIndividualSeedOffset(genome);
+          return seeds.map((s) => s + off);
+        }
+        return seeds;
+      }
+
       function goalEvalSeeds(taskId, goal = null) {
         if (taskId === "lunarlander") {
           const g = goal || goalsByName.get(activeGoalName) || null;
           return lunarEvalSeedsForGen(g ? g.generation : 0);
+        }
+        if (taskId === "snake") {
+          const g = goal || goalsByName.get(activeGoalName) || null;
+          return snakeEvalSeedsForGen(g ? g.generation : 0);
         }
         return null;
       }
@@ -4709,6 +4739,14 @@
             ? `${envParams.gravity ?? -10}:${envParams.enable_wind ? 1 : 0}:${envParams.wind_power ?? 15}:${envParams.turbulence_power ?? 1.5}`
             : "";
           return ep ? `${taskId}@${sKey}@${ep}` : `${taskId}@${sKey}`;
+        }
+        if (taskId === "snake") {
+          const sKey = Array.isArray(evalSeeds) && evalSeeds.length ? evalSeeds.join(",") : "0,1,2,3";
+          const ss = snakeSharedSeedEnabled(envParams) ? 1 : 0;
+          const ep = envParams && typeof envParams === "object"
+            ? `${envParams.max_steps ?? 40}:${envParams.food_reward ?? 1}:${envParams.hit_wall_penalty ?? -5}:${envParams.existence_penalty ?? -0.01}:${ss}`
+            : `40:1:-5:-0.01:${ss}`;
+          return `${taskId}@${sKey}@${ep}`;
         }
         if (!isSceneTask(taskId)) return taskId;
         const sceneKey = resolveSceneKey(taskId, envParams);
@@ -6006,7 +6044,7 @@
         if (shared.physicsBuffer && shared.scene_id) slot.mountedScenes.add(shared.scene_id);
       }
 
-      async function callSimWorkerPoolEval(taskId, genomes, evalSeeds, timeoutMs = 60000, envParams = null) {
+      async function callSimWorkerPoolEval(taskId, genomes, evalSeeds, timeoutMs = 60000, envParams = null, respectSharedSeed = true) {
         const wasmTask = isWasmSimTask(taskId);
         const poolCount = genomes.length >= 2 ? Math.min(SIM_POOL_MAX, genomes.length) : 1;
         const [shared] = await Promise.all([
@@ -6016,7 +6054,7 @@
         if (poolCount === 1) {
           const slot0 = simPool[0];
           const extra0 = slotExtraAssets(slot0, shared);
-          const resp0 = await callSimWorkerSlot(slot0, "evalBatch", { taskId, genomes, seeds: evalSeeds, env_params: envParams, ...extra0 }, timeoutMs);
+          const resp0 = await callSimWorkerSlot(slot0, "evalBatch", { taskId, genomes, seeds: evalSeeds, env_params: envParams, respect_shared_seed: respectSharedSeed, ...extra0 }, timeoutMs);
           markSlotAssetsLoaded(slot0, shared);
           return resp0;
         }
@@ -6034,7 +6072,7 @@
             buckets.map(async (sub, k) => {
               const slot = simPool[k];
               const extra = slotExtraAssets(slot, shared);
-              const r = await callSimWorkerSlot(slot, "evalBatch", { taskId, genomes: sub, seeds: evalSeeds, env_params: envParams, ...extra }, timeoutMs);
+              const r = await callSimWorkerSlot(slot, "evalBatch", { taskId, genomes: sub, seeds: evalSeeds, env_params: envParams, respect_shared_seed: respectSharedSeed, ...extra }, timeoutMs);
               markSlotAssetsLoaded(slot, shared);
               return r;
             })
@@ -6051,13 +6089,13 @@
           await ensureSimWorkerSlot(0, wasmTask, taskId);
           const slot0 = simPool[0];
           const extra0 = slotExtraAssets(slot0, shared);
-          const resp0 = await callSimWorkerSlot(slot0, "evalBatch", { taskId, genomes, seeds: evalSeeds, env_params: envParams, ...extra0 }, timeoutMs * 2);
+          const resp0 = await callSimWorkerSlot(slot0, "evalBatch", { taskId, genomes, seeds: evalSeeds, env_params: envParams, respect_shared_seed: respectSharedSeed, ...extra0 }, timeoutMs * 2);
           markSlotAssetsLoaded(slot0, shared);
           return resp0;
         }
       }
 
-      async function fetchServerEvalBatch(taskId, genomes, seeds = null, includeRollout = true) {
+      async function fetchServerEvalBatch(taskId, genomes, seeds = null, includeRollout = true, envParams = null, respectSharedSeed = true) {
         const res = await fetch(`${basePath}/api/sim/eval-batch/`, {
           method: "POST",
           headers: {
@@ -6069,6 +6107,8 @@
             genomes,
             seeds,
             include_rollout: includeRollout,
+            env_params: envParams,
+            respect_shared_seed: respectSharedSeed,
           }),
         });
         const data = await res.json().catch(() => ({}));
@@ -6078,7 +6118,7 @@
         return data.items;
       }
 
-      async function fetchServerRollout(taskId, genome, seed, maxSteps, nudge, includeGeoms = true) {
+      async function fetchServerRollout(taskId, genome, seed, maxSteps, nudge, includeGeoms = true, envParams = null) {
         const res = await fetch(`${basePath}/api/sim/rollout/`, {
           method: "POST",
           headers: {
@@ -6092,6 +6132,7 @@
             max_steps: maxSteps,
             nudge,
             include_geoms: includeGeoms,
+            env_params: envParams,
           }),
         });
         const data = await res.json().catch(() => ({}));
@@ -6120,13 +6161,14 @@
         return null;
       }
 
-      async function evaluateControlGenomes(taskId, genomes, seeds = null, envParams = null) {
+      async function evaluateControlGenomes(taskId, genomes, seeds = null, envParams = null, opts = null) {
         const spec = getTaskSpec(taskId);
         const effMode = getEffectiveSimMode(taskId);
         const allowServer = Array.isArray(spec.sim_modes) && spec.sim_modes.includes("server");
-        const autoSeeds = (!seeds && taskId === "lunarlander") ? goalEvalSeeds(taskId) : null;
+        const autoSeeds = (!seeds && (taskId === "lunarlander" || taskId === "snake")) ? goalEvalSeeds(taskId) : null;
         const evalSeeds = Array.isArray(seeds) && seeds.length ? seeds : (autoSeeds || spec.eval_seeds || [0, 1]);
-        const isDefault = !seeds || Boolean(autoSeeds);
+        const isDefault = !seeds || Boolean(autoSeeds) || Boolean(opts && opts.respectSharedSeed);
+        const respectSharedSeed = !Array.isArray(seeds) || !seeds.length || Boolean(opts && opts.respectSharedSeed);
         const tKey = evalTaskCacheKey(taskId, envParams, evalSeeds);
 
         const wasmTask = isWasmSimTask(taskId);
@@ -6206,7 +6248,7 @@
           let engineUsed = effMode === "server" ? "server" : (wasmTask ? "client-wasm" : "client-js");
           if (effMode === "client") {
             try {
-              const resp = await callSimWorkerPoolEval(taskId, missing, evalSeeds, 60000, envParams);
+              const resp = await callSimWorkerPoolEval(taskId, missing, evalSeeds, 60000, envParams, respectSharedSeed);
               items = resp.items;
               engineUsed = resp.engine || engineUsed;
               simEngineStatus = engineUsed;
@@ -6219,11 +6261,11 @@
               console.warn("Client simulation worker failed; falling back to server:", err);
               simEngineStatus = "fallback";
               engineUsed = "server";
-              items = await fetchServerEvalBatch(taskId, missing, evalSeeds, isDefault);
+              items = await fetchServerEvalBatch(taskId, missing, evalSeeds, isDefault, envParams, respectSharedSeed);
             }
           } else {
             simEngineStatus = "server";
-            items = await fetchServerEvalBatch(taskId, missing, evalSeeds, isDefault);
+            items = await fetchServerEvalBatch(taskId, missing, evalSeeds, isDefault, envParams, respectSharedSeed);
           }
 
           items.forEach((it, mIdx) => {
@@ -6331,7 +6373,7 @@
             syncSimModeUI(taskId);
           }
         }
-        return fetchServerRollout(taskId, genome, seed, maxSteps, nudge, includeGeoms);
+        return fetchServerRollout(taskId, genome, seed, maxSteps, nudge, includeGeoms, envParams);
       }
 
       function ingestCrowdEvalItems(goalName, generation, items, quorumHint = null, islandId = getGoalIslandId(goalName)) {
@@ -6480,7 +6522,7 @@
               Object.assign(goal.genomes[s.index], s.genome);
             }
           });
-          const entries = await evaluateControlGenomes(taskId, shardGenomes, data.eval_seeds || null, data.env_params || envParams);
+          const entries = await evaluateControlGenomes(taskId, shardGenomes, data.eval_seeds || null, data.env_params || envParams, { respectSharedSeed: true });
           const resultsPayload = [];
           shard.forEach((s, i) => {
             const ent = entries[i];
@@ -6829,6 +6871,63 @@
         drawCartpolePose(ctx, state, force, w, h, trackY, scale, 1.0, null);
       }
 
+      function make2DTaskRenderer({
+        taskId,
+        ensureLoader,
+        getRenderer,
+        drawCard,
+        drawThumb,
+        bg = "#090a10",
+        passEnvParams = true,
+        requireRollout = true,
+        keepLargerCanvas = false,
+      }) {
+        const fillBg = (canvas) => {
+          const ctx = canvas.getContext("2d");
+          ctx.fillStyle = bg;
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        };
+        return {
+          preload(genomes) {
+            const g = passEnvParams ? (goalsByName.get(activeGoalName) || null) : null;
+            return Promise.all([
+              ensureLoader().catch(() => {}),
+              evaluateControlGenomes(taskId, genomes || [], null, g ? g.env_params : null).catch(() => []),
+            ]).then(([, entries]) => entries);
+          },
+          renderCard(genome, canvas, evalEntry) {
+            if (!keepLargerCanvas || !canvas.width || canvas.width < CONTROL_CARD_SIZE) {
+              canvas.width = CONTROL_CARD_SIZE;
+              canvas.height = CONTROL_CARD_SIZE;
+            }
+            const ready = !requireRollout || Boolean(evalEntry && evalEntry.primary_rollout);
+            const r = getRenderer();
+            if (r && ready) return drawCard(r, canvas, evalEntry);
+            fillBg(canvas);
+            ensureLoader().then(() => {
+              const r2 = getRenderer();
+              if (canvas.isConnected && r2 && ready) drawCard(r2, canvas, evalEntry);
+            }).catch(() => {});
+          },
+          renderLineageNode(node, canvas) {
+            canvas.width = LINEAGE_CANVAS_SIZE;
+            canvas.height = LINEAGE_CANVAS_SIZE;
+            const cached = getControlLineageEntry(taskId, node);
+            const r = getRenderer();
+            if (r && (!requireRollout || (cached && cached.primary_rollout))) {
+              return drawThumb(r, canvas, cached);
+            }
+            fillBg(canvas);
+            ensureLoader().then(() => {
+              const r2 = getRenderer();
+              if (!canvas.isConnected || !r2) return;
+              const c2 = getControlLineageEntry(taskId, node);
+              if (!requireRollout || (c2 && c2.primary_rollout)) drawThumb(r2, canvas, c2);
+            }).catch(() => {});
+          },
+        };
+      }
+
       const TaskRenderers = {
         image: {
           preload(genomes, size) {
@@ -6860,121 +6959,39 @@
             return renderCartpoleStaticCanvas(node, canvas, LINEAGE_CANVAS_SIZE);
           },
         },
-        lunarlander: {
-          preload(genomes) {
-            const g = goalsByName.get(activeGoalName) || null;
-            return Promise.all([
-              ensureLunarRenderer().catch(() => {}),
-              evaluateControlGenomes("lunarlander", genomes || [], null, g ? g.env_params : null).catch(() => []),
-            ]).then(([, entries]) => entries);
+        lunarlander: make2DTaskRenderer({
+          taskId: "lunarlander",
+          ensureLoader: ensureLunarRenderer,
+          getRenderer: () => window.DetLunarRenderer,
+          drawCard: (r, canvas, ev) =>
+            r.renderLunarStaticCanvas(canvas, ev.primary_rollout, ev.summary || null, getTaskSpec("lunarlander").max_steps || 1000),
+          drawThumb: (r, canvas, c) =>
+            r.renderLunarLineageThumb(canvas, c.primary_rollout, c.summary || null),
+        }),
+        snake: make2DTaskRenderer({
+          taskId: "snake",
+          ensureLoader: ensureSnakeRenderer,
+          getRenderer: () => window.DetSnakeRenderer,
+          keepLargerCanvas: true,
+          drawCard: (r, canvas, ev) => {
+            const maxSteps = ev.primary_rollout?.max_steps || getTaskSpec("snake").max_steps || 40;
+            return r.renderSnakeStaticCanvas(canvas, ev.primary_rollout, ev.summary || null, maxSteps);
           },
-          renderCard(genome, canvas, evalEntry) {
-            canvas.width = CONTROL_CARD_SIZE;
-            canvas.height = CONTROL_CARD_SIZE;
-            const spec = getTaskSpec("lunarlander");
-            const maxSteps = spec.max_steps || 1000;
-            if (window.DetLunarRenderer && evalEntry && evalEntry.primary_rollout) {
-              return window.DetLunarRenderer.renderLunarStaticCanvas(
-                canvas,
-                evalEntry.primary_rollout,
-                evalEntry.summary || null,
-                maxSteps
-              );
-            }
-            const ctx = canvas.getContext("2d");
-            ctx.fillStyle = "#090a10";
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            ensureLunarRenderer().then(() => {
-              if (canvas.isConnected && window.DetLunarRenderer && evalEntry && evalEntry.primary_rollout) {
-                window.DetLunarRenderer.renderLunarStaticCanvas(
-                  canvas,
-                  evalEntry.primary_rollout,
-                  evalEntry.summary || null,
-                  maxSteps
-                );
-              }
-            }).catch(() => {});
-          },
-          renderLineageNode(node, canvas) {
-            canvas.width = LINEAGE_CANVAS_SIZE;
-            canvas.height = LINEAGE_CANVAS_SIZE;
-            const cached = getControlLineageEntry("lunarlander", node);
-            if (window.DetLunarRenderer && cached && cached.primary_rollout) {
-              return window.DetLunarRenderer.renderLunarLineageThumb(
-                canvas,
-                cached.primary_rollout,
-                cached.summary || null
-              );
-            }
-            const ctx = canvas.getContext("2d");
-            ctx.fillStyle = "#090a10";
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            ensureLunarRenderer().then(() => {
-              if (canvas.isConnected && window.DetLunarRenderer) {
-                const c2 = getControlLineageEntry("lunarlander", node);
-                if (c2 && c2.primary_rollout) {
-                  window.DetLunarRenderer.renderLunarLineageThumb(canvas, c2.primary_rollout, c2.summary || null);
-                }
-              }
-            }).catch(() => {});
-          },
-        },
-        halfcheetah: {
-          preload(genomes) {
-            return Promise.all([
-              ensureCheetahRenderer().catch(() => {}),
-              evaluateControlGenomes("halfcheetah", genomes || []).catch(() => []),
-            ]).then(([, entries]) => entries);
-          },
-          renderCard(genome, canvas, evalEntry) {
-            canvas.width = CONTROL_CARD_SIZE;
-            canvas.height = CONTROL_CARD_SIZE;
-            if (window.DetCheetahRenderer) {
-              return window.DetCheetahRenderer.renderCheetahStaticCanvas(
-                evalEntry ? evalEntry.summary : null,
-                evalEntry ? evalEntry.primary_rollout : null,
-                canvas
-              );
-            }
-            const ctx = canvas.getContext("2d");
-            ctx.fillStyle = "#09090b";
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            ensureCheetahRenderer().then(() => {
-              if (canvas.isConnected && window.DetCheetahRenderer) {
-                window.DetCheetahRenderer.renderCheetahStaticCanvas(
-                  evalEntry ? evalEntry.summary : null,
-                  evalEntry ? evalEntry.primary_rollout : null,
-                  canvas
-                );
-              }
-            }).catch(() => {});
-          },
-          renderLineageNode(node, canvas) {
-            canvas.width = LINEAGE_CANVAS_SIZE;
-            canvas.height = LINEAGE_CANVAS_SIZE;
-            const cached = getControlLineageEntry("halfcheetah", node);
-            if (window.DetCheetahRenderer) {
-              return window.DetCheetahRenderer.renderCheetahStaticCanvas(
-                cached ? cached.summary : null,
-                cached ? cached.primary_rollout : null,
-                canvas
-              );
-            }
-            const ctx = canvas.getContext("2d");
-            ctx.fillStyle = "#09090b";
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            ensureCheetahRenderer().then(() => {
-              if (canvas.isConnected && window.DetCheetahRenderer) {
-                const c2 = getControlLineageEntry("halfcheetah", node);
-                window.DetCheetahRenderer.renderCheetahStaticCanvas(
-                  c2 ? c2.summary : null,
-                  c2 ? c2.primary_rollout : null,
-                  canvas
-                );
-              }
-            }).catch(() => {});
-          },
-        },
+          drawThumb: (r, canvas, c) =>
+            r.renderSnakeLineageThumb(canvas, c.primary_rollout, c.summary || null),
+        }),
+        halfcheetah: make2DTaskRenderer({
+          taskId: "halfcheetah",
+          ensureLoader: ensureCheetahRenderer,
+          getRenderer: () => window.DetCheetahRenderer,
+          bg: "#09090b",
+          passEnvParams: false,
+          requireRollout: false,
+          drawCard: (r, canvas, ev) =>
+            r.renderCheetahStaticCanvas(ev ? ev.summary : null, ev ? ev.primary_rollout : null, canvas),
+          drawThumb: (r, canvas, c) =>
+            r.renderCheetahStaticCanvas(c ? c.summary : null, c ? c.primary_rollout : null, canvas),
+        }),
         external: {
           preload() {
             return Promise.resolve();
@@ -7045,7 +7062,7 @@
       function isCardVisualReady(taskId, evalEntry, envParams = null) {
         if (taskId === "image" || taskId === "cartpole") return true;
         if (taskId === "external") return Boolean(evalEntry);
-        if (taskId === "halfcheetah" || taskId === "lunarlander") return Boolean(evalEntry && evalEntry.primary_rollout);
+        if (taskId === "halfcheetah" || taskId === "lunarlander" || taskId === "snake") return Boolean(evalEntry && evalEntry.primary_rollout);
         if (isSceneTask(taskId)) {
           const sKey = resolveSceneKey(taskId, envParams);
           return Boolean(hasSceneReplayPoses(evalEntry) && sceneVisualPackCache.has(sKey));
@@ -7528,20 +7545,24 @@
         popInput: newRoomPopInput,
         popRangeEl: newRoomPopRangeEl,
         minVotesInput: newRoomMinVotesInput,
+        maxVotesInput: newRoomMaxVotesInput,
         eliteInput: newRoomEliteInput,
         envHyperparamsEl: newRoomEnvHyperparamsEl,
         popTouched: false,
         minVotesTouched: false,
+        maxVotesTouched: false,
         eliteTouched: false,
       };
       const emptyFormCtrls = {
         popInput: emptyPopInput,
         popRangeEl: emptyPopRangeEl,
         minVotesInput: emptyMinVotesInput,
+        maxVotesInput: emptyMaxVotesInput,
         eliteInput: emptyEliteInput,
         envHyperparamsEl: emptyEnvHyperparamsEl,
         popTouched: false,
         minVotesTouched: false,
+        maxVotesTouched: false,
         eliteTouched: false,
       };
       const lineagePanelEl = document.getElementById("lineage-panel");
@@ -7696,6 +7717,12 @@
             ? spec.default_min_votes
             : (initialTask === "image" ? initialMinVotes : defaultMinVotes);
           ctrls.minVotesInput.value = String(nextMinVotes);
+        }
+        if (ctrls.maxVotesInput && !ctrls.maxVotesTouched) {
+          const nextMaxVotes = (typeof spec.default_max_votes === "number" && spec.default_max_votes > 0)
+            ? spec.default_max_votes
+            : initialMaxVotes;
+          ctrls.maxVotesInput.value = String(nextMaxVotes);
         }
         if (ctrls.eliteInput && !ctrls.eliteTouched) {
           const nextElite = typeof spec.default_elite_frac === "number"
@@ -9773,9 +9800,11 @@
         if (sceneTask) ensureSceneVisualResources(taskId, envParams).catch(() => {});
         else if (taskId === "halfcheetah") ensureCheetahRenderer().catch(() => {});
         else if (taskId === "lunarlander") ensureLunarRenderer().catch(() => {});
+        else if (taskId === "snake") ensureSnakeRenderer().catch(() => {});
 
         if (!stateObj.rollout && hasGenomePayload(genome)) {
-          const seed = Array.isArray(spec.eval_seeds) && spec.eval_seeds.length ? spec.eval_seeds[0] : 0;
+          const baseSeeds = goalEvalSeeds(taskId) || spec.eval_seeds || [0];
+          const seed = effectiveSeedsForGenome(taskId, baseSeeds, genome, envParams, true)[0] ?? 0;
           fetchTaskRollout(taskId, genome, seed, maxSteps, null, false, false, envParams)
             .then((ro) => {
               if (swipeLiveAnim === stateObj && canvas.isConnected && ro) {
@@ -9815,6 +9844,12 @@
             if (frameIdx !== lastFrameIdx) {
               lastFrameIdx = frameIdx;
               window.DetLunarRenderer.renderLunarLiveFrame(canvas, ro, frameIdx, maxSteps);
+            }
+          } else if (taskId === "snake" && ro.frames && ro.frames.length > 0 && window.DetSnakeRenderer) {
+            const frameIdx = Math.floor((stateObj.elapsedMs / 1000) / dt) % ro.frames.length;
+            if (frameIdx !== lastFrameIdx) {
+              lastFrameIdx = frameIdx;
+              window.DetSnakeRenderer.renderSnakeLiveFrame(canvas, ro, frameIdx, ro.max_steps || maxSteps);
             }
           } else if (taskId === "halfcheetah" && ro.frames && ro.frames.length > 0 && window.DetCheetahRenderer) {
             const frameIdx = Math.floor((stateObj.elapsedMs / 1000) / dt) % ro.frames.length;
@@ -10385,8 +10420,8 @@
           return;
         }
 
-        const evalSeeds = spec.eval_seeds || [0, 1];
-        const tKey = evalTaskCacheKey(taskId, envParams);
+        const evalSeeds = goalEvalSeeds(taskId, goal) || spec.eval_seeds || [0, 1];
+        const tKey = evalTaskCacheKey(taskId, envParams, evalSeeds);
         const topGenomes = topIdxs.map((i) => goal.genomes[i]).filter(Boolean);
         await Promise.all([
           spec.crowd_contribute ? Promise.all(topGenomes.map(ensureGenomeSha256)) : Promise.resolve(),
@@ -10931,6 +10966,7 @@
         if (sceneTask) ensureSceneVisualResources(taskId, envParams).catch(() => {});
         else if (taskId === "halfcheetah") ensureCheetahRenderer().catch(() => {});
         else if (taskId === "lunarlander") ensureLunarRenderer().catch(() => {});
+        else if (taskId === "snake") ensureSnakeRenderer().catch(() => {});
         const activeGoal = goalsByName.get(activeGoalName);
         const crowdFallback = activeGoal && goalTaskId(activeGoal) === taskId
           ? getCrowdTrustEntry(activeGoal.name, activeGoal.generation, genome)
@@ -10940,7 +10976,8 @@
           stateObj.rollout = cached.primary_rollout;
           stateObj.summary = cached.summary || null;
         } else {
-          const seed = Array.isArray(spec.eval_seeds) && spec.eval_seeds.length ? spec.eval_seeds[0] : 0;
+          const baseSeeds = goalEvalSeeds(taskId, activeGoal) || spec.eval_seeds || [0];
+          const seed = effectiveSeedsForGenome(taskId, baseSeeds, genome, envParams, true)[0] ?? 0;
           ensureGenomeObjectHydrated(genome, activeGoal)
             .then((hydrated) => {
               if (!hydrated || !hasGenomePayload(hydrated) || activeHoverAnim !== stateObj) return null;
@@ -10986,6 +11023,13 @@
             if (frameIdx !== lastFrameIdx) {
               lastFrameIdx = frameIdx;
               window.DetLunarRenderer.renderLunarLiveFrame(canvas, ro, frameIdx, maxSteps);
+            }
+          } else if (taskId === "snake" && ro.frames && ro.frames.length > 0 && window.DetSnakeRenderer) {
+            const elapsedSteps = Math.max(0, Math.floor(((now - startPerf) / 1000) / dt));
+            const frameIdx = elapsedSteps % ro.frames.length;
+            if (frameIdx !== lastFrameIdx) {
+              lastFrameIdx = frameIdx;
+              window.DetSnakeRenderer.renderSnakeLiveFrame(canvas, ro, frameIdx, ro.max_steps || maxSteps);
             }
           } else if (taskId === "halfcheetah" && ro.frames && ro.frames.length > 0 && window.DetCheetahRenderer) {
             const elapsedSteps = Math.max(0, Math.floor(((now - startPerf) / 1000) / dt));
@@ -11207,12 +11251,12 @@
       async function hydrateCrowdControlGoal(goalSnap, cardRefs, renderer, maxSteps, spec, renderTokenSnap) {
         const taskId = goalTaskId(goalSnap);
         const envParams = goalSnap.env_params || null;
-        const tKey = evalTaskCacheKey(taskId, envParams);
+        const evalSeeds = goalEvalSeeds(taskId, goalSnap) || spec.eval_seeds || [0, 1];
+        const tKey = evalTaskCacheKey(taskId, envParams, evalSeeds);
         const crowdEnabled = Boolean(spec.crowd_contribute && crowdConfig.enabled);
         const sharded = isGoalSharded(goalSnap);
         const sceneTask = isSceneTask(taskId);
         const isStale = () => renderTokenSnap !== activeGoalRenderToken || goalsByName.get(activeGoalName) !== goalSnap;
-        const evalSeeds = spec.eval_seeds || [0, 1];
         clearGridCardObserver();
 
         // Stage A: Lightweight SHA + IndexedDB + Crowd Room Evals ONLY (zero WASM / physics / baseModel downloads!)
@@ -11504,7 +11548,14 @@
         const taskPrefix = omitTaskPrefix ? "" : `${baseTaskLabel} \u00b7 `;
         const broodSizeMeta = Number(goal.brood_size || 1);
         const broodSuffix = broodSizeMeta > 1 ? ` \u00b7 brood \u00d7${broodSizeMeta}` : "";
-        activeGoalGen.textContent = `${taskPrefix}gen ${goal.generation} \u00b7 pop ${popSize} \u00b7 cap ${mvLimit}v \u00b7 \u03c3 ${sigma} \u00b7 elite ${elitePct}% \u00b7 cross ${crossPct}%${broodSuffix}`;
+        let seedSuffix = "";
+        if (taskId === "snake") {
+          const gSeeds = snakeEvalSeedsForGen(goal.generation);
+          seedSuffix = snakeSharedSeedEnabled(envParams)
+            ? ` \u00b7 seeds ${gSeeds[0]}\u2013${gSeeds[gSeeds.length - 1]} (shared)`
+            : ` \u00b7 per-indiv seeds (+${gSeeds[0]})`;
+        }
+        activeGoalGen.textContent = `${taskPrefix}gen ${goal.generation} \u00b7 pop ${popSize} \u00b7 cap ${mvLimit}v \u00b7 \u03c3 ${sigma} \u00b7 elite ${elitePct}% \u00b7 cross ${crossPct}%${broodSuffix}${seedSuffix}`;
         renderArchipelagoUI(goal);
         const migrantLegendEl = document.getElementById("lineage-legend-migrant");
         if (migrantLegendEl) {
@@ -11649,7 +11700,9 @@
               if (missingRefs.length > 0) {
                 const prep = taskId === "lunarlander"
                   ? ensureLunarRenderer().catch(() => {})
-                  : (taskId === "halfcheetah" ? ensureCheetahRenderer().catch(() => {}) : Promise.resolve());
+                  : (taskId === "snake"
+                    ? ensureSnakeRenderer().catch(() => {})
+                    : (taskId === "halfcheetah" ? ensureCheetahRenderer().catch(() => {}) : Promise.resolve()));
                 prep.then(() => evaluateControlGenomes(taskId, missingRefs.map((r) => r.genome), null, envParams))
                   .then((entries) => {
                     if (renderTokenSnap !== activeGoalRenderToken || goalsByName.get(activeGoalName) !== goalSnap) return;
@@ -12132,10 +12185,10 @@
         clearLineageThumbObserver();
         const taskId = goalTaskId(goal);
         const envParams = goal.env_params || null;
-        const tKey = evalTaskCacheKey(taskId, envParams);
-        if (!isWasmSimTask(taskId) || !candidates.length) return;
         const spec = getTaskSpec(taskId);
-        const evalSeeds = spec.eval_seeds || [0, 1];
+        const evalSeeds = goalEvalSeeds(taskId, goal) || spec.eval_seeds || [0, 1];
+        const tKey = evalTaskCacheKey(taskId, envParams, evalSeeds);
+        if (!isWasmSimTask(taskId) || !candidates.length) return;
         const thumbSeed = evalSeeds.length ? evalSeeds[0] : 0;
         const thumbSeeds = [thumbSeed];
         const goalName = goal.name;
@@ -13788,29 +13841,40 @@
         renderSeedTray();
         syncSeedCapacityState();
       });
-      newRoomPopInput.addEventListener("input", () => {
-        newRoomFormCtrls.popTouched = true;
-        if (newRoomMinVotesInput && !newRoomFormCtrls.minVotesTouched && newRoomTaskSelect) {
-          const spec = getTaskSpec(newRoomTaskSelect.value);
-          if (spec.sim_phase_enabled) {
-            const pVal = parseInt(newRoomPopInput.value, 10);
-            if (!Number.isNaN(pVal) && pVal >= 2) {
-              newRoomMinVotesInput.value = String(Math.max(1, Math.round(pVal / 2)));
+      function resolveTaskDefaultMaxVotes(spec) {
+        return (typeof spec.default_max_votes === "number" && spec.default_max_votes > 0)
+          ? spec.default_max_votes
+          : initialMaxVotes;
+      }
+
+      function bindGoalFormListeners(taskSelect, ctrls, onPopInput = null) {
+        if (ctrls.popInput) {
+          ctrls.popInput.addEventListener("input", () => {
+            ctrls.popTouched = true;
+            if (taskSelect) {
+              const spec = getTaskSpec(taskSelect.value);
+              if (spec.sim_phase_enabled) {
+                const pVal = parseInt(ctrls.popInput.value, 10);
+                if (!Number.isNaN(pVal) && pVal >= 2) {
+                  const fullRatio = Boolean(spec.default_pop_size && spec.default_min_votes >= spec.default_pop_size);
+                  if (ctrls.minVotesInput && !ctrls.minVotesTouched) {
+                    ctrls.minVotesInput.value = String(fullRatio ? pVal : Math.max(1, Math.round(pVal / 2)));
+                  }
+                  if (fullRatio && ctrls.maxVotesInput && !ctrls.maxVotesTouched) {
+                    ctrls.maxVotesInput.value = String(Math.max(1, Math.min(256, pVal)));
+                  }
+                }
+              }
             }
-          }
+            if (onPopInput) onPopInput();
+          });
         }
-        syncSeedCapacityState();
-      });
-      if (newRoomMinVotesInput) {
-        newRoomMinVotesInput.addEventListener("input", () => {
-          newRoomFormCtrls.minVotesTouched = true;
-        });
+        if (ctrls.minVotesInput) ctrls.minVotesInput.addEventListener("input", () => { ctrls.minVotesTouched = true; });
+        if (ctrls.maxVotesInput) ctrls.maxVotesInput.addEventListener("input", () => { ctrls.maxVotesTouched = true; });
+        if (ctrls.eliteInput) ctrls.eliteInput.addEventListener("input", () => { ctrls.eliteTouched = true; });
       }
-      if (newRoomEliteInput) {
-        newRoomEliteInput.addEventListener("input", () => {
-          newRoomFormCtrls.eliteTouched = true;
-        });
-      }
+
+      bindGoalFormListeners(newRoomTaskSelect, newRoomFormCtrls, syncSeedCapacityState);
       if (newRoomTaskSelect) {
         newRoomTaskSelect.addEventListener("change", () => {
           applyTaskDefaults(newRoomTaskSelect.value, newRoomFormCtrls);
@@ -13884,7 +13948,7 @@
         const pop = parsePopValue(newRoomPopInput, fallbackPop, maxPop, minPop);
         const taskDefaultMinVotes = taskSpec.default_min_votes > 0 ? taskSpec.default_min_votes : defaultMinVotes;
         const minVotes = parseMinVotesValue(newRoomMinVotesInput, taskDefaultMinVotes);
-        const mv = parseMaxVotesValue(newRoomMaxVotesInput);
+        const mv = parseMaxVotesValue(newRoomMaxVotesInput, resolveTaskDefaultMaxVotes(taskSpec));
         const sigma = parseSigmaValue(newRoomSigmaInput);
         const eliteFrac = parseEliteValue(newRoomEliteInput);
         const crossoverRate = parseCrossoverValue(newRoomCrossoverInput);
@@ -14010,30 +14074,7 @@
         }
       });
 
-      if (emptyPopInput) {
-        emptyPopInput.addEventListener("input", () => {
-          emptyFormCtrls.popTouched = true;
-          if (emptyMinVotesInput && !emptyFormCtrls.minVotesTouched && emptyTaskSelect) {
-            const spec = getTaskSpec(emptyTaskSelect.value);
-            if (spec.sim_phase_enabled) {
-              const pVal = parseInt(emptyPopInput.value, 10);
-              if (!Number.isNaN(pVal) && pVal >= 2) {
-                emptyMinVotesInput.value = String(Math.max(1, Math.round(pVal / 2)));
-              }
-            }
-          }
-        });
-      }
-      if (emptyMinVotesInput) {
-        emptyMinVotesInput.addEventListener("input", () => {
-          emptyFormCtrls.minVotesTouched = true;
-        });
-      }
-      if (emptyEliteInput) {
-        emptyEliteInput.addEventListener("input", () => {
-          emptyFormCtrls.eliteTouched = true;
-        });
-      }
+      bindGoalFormListeners(emptyTaskSelect, emptyFormCtrls);
       if (emptyTaskSelect) {
         applyTaskDefaults(emptyTaskSelect.value || initialTask, emptyFormCtrls);
         emptyTaskSelect.addEventListener("change", () => {
@@ -14065,7 +14106,7 @@
           const pop = parsePopValue(emptyPopInput, fallbackPop, spec.max_pop_size || 1024, spec.min_pop_size || 3);
           const taskDefaultMinVotes = spec.default_min_votes > 0 ? spec.default_min_votes : initialMinVotes;
           const minVotes = parseMinVotesValue(emptyMinVotesInput, taskDefaultMinVotes);
-          const mv = parseMaxVotesValue(emptyMaxVotesInput);
+          const mv = parseMaxVotesValue(emptyMaxVotesInput, resolveTaskDefaultMaxVotes(spec));
           const sigma = parseSigmaValue(emptySigmaInput);
           const eliteFrac = parseEliteValue(emptyEliteInput);
           const crossoverRate = parseCrossoverValue(emptyCrossoverInput);
@@ -15045,11 +15086,11 @@
             });
           return;
         }
-        if (taskId === "lunarlander") {
-          const needsActs = !stateObj.stepActivations && (forceUpgrade || fsViewMode === "split") && getEffectiveSimMode("lunarlander") === "client";
+        if (taskId === "lunarlander" || taskId === "snake") {
+          const needsActs = !stateObj.stepActivations && (forceUpgrade || fsViewMode === "split") && getEffectiveSimMode(taskId) === "client";
           if (!needsActs) return;
           stateObj._actsUpgradeInFlight = true;
-          fetchTaskRollout("lunarlander", stateObj.genome, stateObj.seed, stateObj.max_steps, stateObj.nudgeTag || null, true, false, stateObj.env_params || null)
+          fetchTaskRollout(taskId, stateObj.genome, stateObj.seed, stateObj.max_steps, stateObj.nudgeTag || null, true, false, stateObj.env_params || null)
             .then((ro) => {
               if (fsSimState === stateObj && ro && ro.stepActivations) {
                 stateObj.stepActivations = ro.stepActivations;
@@ -15359,6 +15400,34 @@
           return;
         }
 
+        if (fsSimState.taskId === "snake") {
+          const frames = fsSimState.frames || [];
+          const idx = Math.min(fsSimState.step || 0, Math.max(0, frames.length - 1));
+          const f = frames[idx] || frames[0] || [1, 0, 1, 0, 0, 0, 1, 0, 0];
+          const dirNames = ["up", "right", "down", "left"];
+          const dirIdx = ((Number(f[2] || 0) | 0) % 4 + 4) % 4;
+          const cumRet = Number(f[3] || 0);
+          const apples = Number(f[4] || 0);
+          const slen = Number(f[6] || 1);
+          const gridSz = Number(fsSimState.grid_size || 4);
+          const isFinal = frames.length > 0 && idx >= frames.length - 1;
+          const out = String(fsSimState.outcome || "playing");
+          const status = fsSimState.loading
+            ? "simulating..."
+            : fsSimState.nudgeTag
+              ? `nudge: ${fsSimState.nudgeTag}`
+              : isFinal
+                ? (out === "won" ? "board cleared!" : out)
+                : (fsSimState.playing ? "live" : "paused");
+          if (parts.step) parts.step.textContent = `${idx}/${fsSimState.max_steps}`;
+          if (parts.ret) parts.ret.textContent = `${cumRet >= 0 ? "+" : ""}${cumRet.toFixed(2)}`;
+          if (parts.apples) parts.apples.textContent = String(apples);
+          if (parts.length) parts.length.textContent = `${slen}/${gridSz * gridSz}`;
+          if (parts.dir) parts.dir.textContent = dirNames[dirIdx];
+          if (parts.status) parts.status.textContent = status;
+          return;
+        }
+
         if (fsSimState.taskId === "halfcheetah") {
           const idx = fsSimState.step || 0;
           const frames = fsSimState.frames || [];
@@ -15429,6 +15498,17 @@
           }
           return;
         }
+        if (stateObj.taskId === "snake" && stateObj.frames && stateObj.frames.length) {
+          const idx = Math.min(stateObj.step || 0, Math.max(0, stateObj.frames.length - 1));
+          if (stateObj.stepActivations && stateObj.stepActivations[idx]) {
+            fsNetInspector.updateActivations(stateObj.stepActivations[idx]);
+          } else if (stateObj.decoded && window.DetSnakeRenderer) {
+            const obs = window.DetSnakeRenderer.snakeObsFromFrame(stateObj.frames[idx], stateObj.grid_size || 4);
+            const tr = forwardPolicyWithTrace(stateObj.decoded, obs);
+            fsNetInspector.updateActivations(tr.activations);
+          }
+          return;
+        }
         if (stateObj.taskId === "halfcheetah" && stateObj.frames && stateObj.frames.length) {
           const idx = Math.min(stateObj.step || 0, Math.max(0, stateObj.frames.length - 1));
           if (stateObj.stepActivations && stateObj.stepActivations[idx]) {
@@ -15468,54 +15548,26 @@
         }
       }
 
-      function loadLunarFullscreenRollout(stateObj, seed, nudgeId = null) {
-        stateObj.loading = true;
-        stateObj.nudgeTag = nudgeId || "";
-        stateObj.frames = [];
-        stateObj.terrain = null;
-        stateObj.terrain_x = null;
-        stateObj.terrain_y = null;
-        stateObj.outcome = "flying";
-        stateObj.stepActivations = null;
-        stateObj.step = 0;
-        stateObj.doneAtPerf = 0;
+      function paintFsSnakeFrame(stateObj) {
+        if (!stateObj || !stateObj.frames || !stateObj.frames.length) return;
+        const idx = Math.min(stateObj.step || 0, stateObj.frames.length - 1);
         setFsCanvasMode(false);
-        renderFullscreenTelemetry(true);
-
-        Promise.all([
-          fetchTaskRollout("lunarlander", stateObj.genome, seed, stateObj.max_steps, nudgeId, true, false, stateObj.env_params || null),
-          ensureLunarRenderer().catch(() => {}),
-        ])
-          .then(([ro]) => {
-            if (fsSimState !== stateObj || !ro) return;
-            stateObj.loading = false;
-            stateObj.seed = seed;
-            stateObj.frames = ro.frames || [];
-            stateObj.terrain = ro.terrain || ro.terrain_y || null;
-            stateObj.terrain_x = ro.terrain_x || null;
-            stateObj.terrain_y = ro.terrain_y || ro.heights || null;
-            stateObj.helipad_x1 = ro.helipad_x1;
-            stateObj.helipad_x2 = ro.helipad_x2;
-            stateObj.helipad_y = ro.helipad_y;
-            stateObj.pose_stride = ro.pose_stride || 1;
-            stateObj.outcome = ro.outcome || "flying";
-            stateObj.stepActivations = ro.stepActivations || null;
-            stateObj.step = 0;
-            stateObj.lastStepPerf = performance.now();
-            paintFsLunarFrame(stateObj);
-            paintFsLiveNetworkStep(stateObj);
-            renderFullscreenTelemetry(true);
-          })
-          .catch((err) => {
-            if (fsSimState !== stateObj) return;
-            stateObj.loading = false;
-            if (fsHeldoutStatusEl) {
-              fsHeldoutStatusEl.style.color = "var(--err)";
-              fsHeldoutStatusEl.textContent = err.message || "Lunar Lander rollout failed.";
-              fsHeldoutStatusEl.hidden = false;
+        const roObj = {
+          grid_size: stateObj.grid_size || 4,
+          frames: stateObj.frames,
+          steps: stateObj.frames.length - 1,
+          max_steps: stateObj.max_steps,
+          outcome: stateObj.outcome,
+        };
+        if (window.DetSnakeRenderer) {
+          window.DetSnakeRenderer.renderSnakeLiveFrame(fsCanvasEl, roObj, idx, stateObj.max_steps);
+        } else {
+          ensureSnakeRenderer().then(() => {
+            if (fsSimState === stateObj && window.DetSnakeRenderer) {
+              window.DetSnakeRenderer.renderSnakeLiveFrame(fsCanvasEl, roObj, stateObj.step || 0, stateObj.max_steps);
             }
-            renderFullscreenTelemetry(true);
-          });
+          }).catch(() => {});
+        }
       }
 
       function paintFsCheetahFrame(stateObj) {
@@ -15546,54 +15598,6 @@
         }
       }
 
-      function loadCheetahFullscreenRollout(stateObj, seed, nudgeId = null) {
-        stateObj.loading = true;
-        stateObj.nudgeTag = nudgeId || "";
-        stateObj.frames = [];
-        stateObj.vxTrace = [];
-        stateObj.stepActivations = null;
-        stateObj.geom_specs = null;
-        stateObj.geom_poses = null;
-        stateObj.step = 0;
-        stateObj.doneAtPerf = 0;
-        setFsCanvasMode(false);
-        if (window.DetCheetahRenderer) {
-          window.DetCheetahRenderer.renderCheetahStaticCanvas(null, null, fsCanvasEl);
-        }
-        renderFullscreenTelemetry(true);
-
-        const glReady = hasWebGL2 ? ensureAssetScript(ASSET_URLS.mujocoGl).catch(() => {}) : Promise.resolve();
-        Promise.all([
-          fetchTaskRollout("halfcheetah", stateObj.genome, seed, stateObj.max_steps, nudgeId, true, hasWebGL2),
-          glReady,
-        ])
-          .then(([ro]) => {
-            if (fsSimState !== stateObj) return;
-            stateObj.loading = false;
-            stateObj.seed = seed;
-            stateObj.frames = ro.frames || [];
-            stateObj.vxTrace = ro.vx_trace || [];
-            stateObj.stepActivations = ro.stepActivations || null;
-            stateObj.geom_specs = ro.geom_specs || null;
-            stateObj.geom_poses = ro.geom_poses || null;
-            stateObj.step = 0;
-            stateObj.lastStepPerf = performance.now();
-            paintFsCheetahFrame(stateObj);
-            paintFsLiveNetworkStep(stateObj);
-            renderFullscreenTelemetry(true);
-          })
-          .catch((err) => {
-            if (fsSimState !== stateObj) return;
-            stateObj.loading = false;
-            if (fsHeldoutStatusEl) {
-              fsHeldoutStatusEl.style.color = "var(--err)";
-              fsHeldoutStatusEl.textContent = err.message || "HalfCheetah rollout failed.";
-              fsHeldoutStatusEl.hidden = false;
-            }
-            renderFullscreenTelemetry(true);
-          });
-      }
-
       function paintFsSceneFrame(stateObj) {
         if (!stateObj || !Array.isArray(stateObj.body_poses) || !stateObj.body_poses.length) return;
         const idx = Math.min(stateObj.step || 0, stateObj.body_poses.length - 1);
@@ -15619,38 +15623,143 @@
         }
       }
 
-      function loadSceneFullscreenRollout(stateObj, seed, nudgeId = null) {
-        const taskId = stateObj.taskId;
-        const envParams = stateObj.env_params || null;
+      const FULLSCREEN_ROLLOUT_ADAPTERS = {
+        scene: {
+          frameList: (s) => s.body_poses || [],
+          frameMs: (s) => s.dt * Math.max(1, Number(s.pose_stride || 1)) * 1000,
+          maxDelta: 3,
+          includeGeoms: true,
+          errMsg: "Browser WASM rollout failed.",
+          prep: (s) => ensureSceneVisualResources(s.taskId, s.env_params || null),
+          reset(s) {
+            s.body_poses = [];
+            s.pose_stride = 1;
+            s.stepTrace = null;
+            s.terminated = false;
+          },
+          apply(s, ro) {
+            s.body_poses = ro.body_poses || [];
+            s.pose_stride = ro.pose_stride || 1;
+            s.stepTrace = ro.stepTrace || null;
+            s.vxTrace = ro.vx_trace || [];
+            s.rolloutReturn = ro.return || 0;
+            s.terminated = Boolean(ro.terminated);
+          },
+          paint: paintFsSceneFrame,
+        },
+        lunarlander: {
+          frameList: (s) => s.frames || [],
+          frameMs: (s) => s.dt * 1000,
+          maxDelta: 4,
+          includeGeoms: false,
+          errMsg: "Lunar Lander rollout failed.",
+          prep: () => ensureLunarRenderer().catch(() => {}),
+          reset(s) {
+            s.frames = [];
+            s.terrain = null;
+            s.terrain_x = null;
+            s.terrain_y = null;
+            s.outcome = "flying";
+            setFsCanvasMode(false);
+          },
+          apply(s, ro) {
+            s.frames = ro.frames || [];
+            s.terrain = ro.terrain || ro.terrain_y || null;
+            s.terrain_x = ro.terrain_x || null;
+            s.terrain_y = ro.terrain_y || ro.heights || null;
+            s.helipad_x1 = ro.helipad_x1;
+            s.helipad_x2 = ro.helipad_x2;
+            s.helipad_y = ro.helipad_y;
+            s.pose_stride = ro.pose_stride || 1;
+            s.outcome = ro.outcome || "flying";
+          },
+          paint: paintFsLunarFrame,
+        },
+        snake: {
+          frameList: (s) => s.frames || [],
+          frameMs: (s) => s.dt * 1000,
+          maxDelta: 2,
+          includeGeoms: false,
+          repaintOnWrap: true,
+          errMsg: "Snake rollout failed.",
+          prep: () => ensureSnakeRenderer().catch(() => {}),
+          reset(s) {
+            s.frames = [];
+            s.outcome = "playing";
+            setFsCanvasMode(false);
+          },
+          apply(s, ro) {
+            s.grid_size = ro.grid_size || 4;
+            s.max_steps = ro.max_steps || s.max_steps;
+            s.frames = ro.frames || [];
+            s.outcome = ro.outcome || "playing";
+          },
+          paint: paintFsSnakeFrame,
+        },
+        halfcheetah: {
+          frameList: (s) => s.frames || [],
+          frameMs: (s) => s.dt * 1000,
+          maxDelta: 3,
+          includeGeoms: hasWebGL2,
+          errMsg: "HalfCheetah rollout failed.",
+          prep: () => (hasWebGL2 ? ensureAssetScript(ASSET_URLS.mujocoGl).catch(() => {}) : Promise.resolve()),
+          reset(s) {
+            s.frames = [];
+            s.vxTrace = [];
+            s.geom_specs = null;
+            s.geom_poses = null;
+            setFsCanvasMode(false);
+            if (window.DetCheetahRenderer) {
+              window.DetCheetahRenderer.renderCheetahStaticCanvas(null, null, fsCanvasEl);
+            }
+          },
+          apply(s, ro) {
+            s.frames = ro.frames || [];
+            s.vxTrace = ro.vx_trace || [];
+            s.geom_specs = ro.geom_specs || null;
+            s.geom_poses = ro.geom_poses || null;
+          },
+          paint: paintFsCheetahFrame,
+        },
+      };
+
+      function getFullscreenRolloutAdapter(taskId) {
+        return isSceneTask(taskId) ? FULLSCREEN_ROLLOUT_ADAPTERS.scene : (FULLSCREEN_ROLLOUT_ADAPTERS[taskId] || null);
+      }
+
+      function loadFullscreenRollout(stateObj, seed, nudgeId = null) {
+        const adapter = getFullscreenRolloutAdapter(stateObj.taskId);
+        if (!adapter) return;
         stateObj.loading = true;
         stateObj.nudgeTag = nudgeId || "";
-        stateObj.body_poses = [];
-        stateObj.pose_stride = 1;
-        stateObj.stepTrace = null;
         stateObj.stepActivations = null;
-        stateObj.terminated = false;
         stateObj.step = 0;
         stateObj.doneAtPerf = 0;
+        adapter.reset(stateObj);
         renderFullscreenTelemetry(true);
 
         Promise.all([
-          fetchTaskRollout(taskId, stateObj.genome, seed, stateObj.max_steps, nudgeId, true, true, envParams),
-          ensureSceneVisualResources(taskId, envParams),
+          fetchTaskRollout(
+            stateObj.taskId,
+            stateObj.genome,
+            seed,
+            stateObj.max_steps,
+            nudgeId,
+            true,
+            adapter.includeGeoms,
+            stateObj.env_params || null
+          ),
+          adapter.prep(stateObj),
         ])
           .then(([ro]) => {
             if (fsSimState !== stateObj || !ro) return;
             stateObj.loading = false;
             stateObj.seed = seed;
-            stateObj.body_poses = ro.body_poses || [];
-            stateObj.pose_stride = ro.pose_stride || 1;
-            stateObj.stepTrace = ro.stepTrace || null;
-            stateObj.vxTrace = ro.vx_trace || [];
             stateObj.stepActivations = ro.stepActivations || null;
-            stateObj.rolloutReturn = ro.return || 0;
-            stateObj.terminated = Boolean(ro.terminated);
+            adapter.apply(stateObj, ro);
             stateObj.step = 0;
             stateObj.lastStepPerf = performance.now();
-            paintFsSceneFrame(stateObj);
+            adapter.paint(stateObj);
             paintFsLiveNetworkStep(stateObj);
             renderFullscreenTelemetry(true);
           })
@@ -15659,7 +15768,7 @@
             stateObj.loading = false;
             if (fsHeldoutStatusEl) {
               fsHeldoutStatusEl.style.color = "var(--err)";
-              fsHeldoutStatusEl.textContent = err.message || "Browser WASM rollout failed.";
+              fsHeldoutStatusEl.textContent = err.message || adapter.errMsg;
               fsHeldoutStatusEl.hidden = false;
             }
             renderFullscreenTelemetry(true);
@@ -15670,16 +15779,8 @@
         if (!fsSimState) return;
         const s = typeof newSeed === "number" ? newSeed : fsSimState.seed;
         fsSimState.seed = s;
-        if (isSceneTask(fsSimState.taskId)) {
-          loadSceneFullscreenRollout(fsSimState, s, null);
-          return;
-        }
-        if (fsSimState.taskId === "lunarlander") {
-          loadLunarFullscreenRollout(fsSimState, s, null);
-          return;
-        }
-        if (fsSimState.taskId === "halfcheetah") {
-          loadCheetahFullscreenRollout(fsSimState, s, null);
+        if (getFullscreenRolloutAdapter(fsSimState.taskId)) {
+          loadFullscreenRollout(fsSimState, s, null);
           return;
         }
         fsSimState.step = 0;
@@ -15691,6 +15792,31 @@
         renderCartpoleLiveFrame(fsCanvasEl, fsSimState.state, 0, 0, fsSimState.max_steps);
         paintFsLiveNetworkStep(fsSimState);
         renderFullscreenTelemetry(true);
+      }
+
+      function syncFullscreenSeedSelect(taskId, genome, envParams = null) {
+        if (!fsSimSeedSelect) return;
+        const spec = getTaskSpec(taskId);
+        const activeGoal = goalsByName.get(activeGoalName) || null;
+        const baseSeeds = goalEvalSeeds(taskId, activeGoal) || spec.eval_seeds || [0, 1, 2];
+        const effSeeds = effectiveSeedsForGenome(taskId, baseSeeds, genome, envParams, true);
+        const prevVal = fsSimSeedSelect.value;
+        fsSimSeedSelect.replaceChildren();
+        effSeeds.forEach((s, idx) => {
+          const opt = document.createElement("option");
+          opt.value = String(s);
+          opt.textContent = `Ep ${idx + 1} (s=${s})`;
+          fsSimSeedSelect.appendChild(opt);
+        });
+        const randOpt = document.createElement("option");
+        randOpt.value = "random";
+        randOpt.textContent = "Random seed";
+        fsSimSeedSelect.appendChild(randOpt);
+        if (prevVal === "random" || effSeeds.some((s) => String(s) === prevVal)) {
+          fsSimSeedSelect.value = prevVal;
+        } else if (effSeeds.length) {
+          fsSimSeedSelect.value = String(effSeeds[0]);
+        }
       }
 
       function startFullscreenSim(genome, taskId, envParams = null) {
@@ -15707,6 +15833,7 @@
         if (fsSimPlayBtn) fsSimPlayBtn.textContent = "Pause";
         if (fsSimVideoBtn) fsSimVideoBtn.hidden = !(spec.supports_video && spec.allow_server_video !== false);
         renderFullscreenNudgeButtons(taskId);
+        syncFullscreenSeedSelect(taskId, genome, envParams);
 
         const seed = selectedFullscreenSeed();
         const decoded = decodePolicyForTask(genome, taskId);
@@ -15736,77 +15863,48 @@
         };
         fsSimState = stateObj;
 
-        if (isSceneTask(taskId)) {
+        const fsAdapter = getFullscreenRolloutAdapter(taskId);
+        if (fsAdapter) {
           const activeGoal = goalsByName.get(activeGoalName);
-          const crowdFallback = activeGoal && goalTaskId(activeGoal) === taskId
+          const crowdFallback = isSceneTask(taskId) && activeGoal && goalTaskId(activeGoal) === taskId
             ? getCrowdTrustEntry(activeGoal.name, activeGoal.generation, genome)
             : null;
           const cached = getCachedControlEntry(taskId, genome, envParams) || crowdFallback;
-          stateObj.summary = cached ? cached.summary : null;
-          if (cached && cached.primary_rollout && Array.isArray(cached.primary_rollout.body_poses) && seed === (spec.eval_seeds?.[0] ?? 0)) {
-            const ro0 = cached.primary_rollout;
-            stateObj.body_poses = ro0.body_poses;
-            stateObj.pose_stride = ro0.pose_stride || 1;
-            stateObj.stepTrace = ro0.stepTrace || null;
-            stateObj.vxTrace = ro0.vx_trace || [];
-            stateObj.stepActivations = ro0.stepActivations || null;
-            stateObj.rolloutReturn = ro0.return || (stateObj.summary ? stateObj.summary.primary_value : 0) || 0;
-            stateObj.terminated = Boolean(ro0.terminated);
-            ensureSceneVisualResources(taskId, envParams).then(() => {
-              if (fsSimState === stateObj) paintFsSceneFrame(stateObj);
-            });
-            paintFsSceneFrame(stateObj);
-            paintFsLiveNetworkStep(stateObj);
-            renderFullscreenTelemetry(true);
-            // Upgrade strided card preview rollout to 50Hz + neural activations only when WASM is already warm or Split Live is active
-            upgradeFsSimRolloutForSplit(stateObj, false);
-          } else {
-            loadSceneFullscreenRollout(stateObj, seed, null);
-          }
-        } else if (taskId === "lunarlander") {
-          const cached = getCachedControlEntry("lunarlander", genome, envParams);
           const ro0 = cached && cached.primary_rollout ? cached.primary_rollout : null;
-          if (ro0 && ro0.frames && Number(ro0.seed) === Number(seed)) {
-            stateObj.frames = ro0.frames;
-            stateObj.terrain = ro0.terrain || ro0.terrain_y || null;
-            stateObj.terrain_x = ro0.terrain_x || null;
-            stateObj.terrain_y = ro0.terrain_y || ro0.heights || null;
-            stateObj.helipad_x1 = ro0.helipad_x1;
-            stateObj.helipad_x2 = ro0.helipad_x2;
-            stateObj.helipad_y = ro0.helipad_y;
-            stateObj.pose_stride = ro0.pose_stride || 1;
-            stateObj.outcome = ro0.outcome || "flying";
+          if (isSceneTask(taskId)) stateObj.summary = cached ? cached.summary : null;
+          const hasFrames = Boolean(
+            ro0 && (isSceneTask(taskId) ? Array.isArray(ro0.body_poses) : ro0.frames)
+          );
+          const seedMatches = (taskId === "lunarlander" || taskId === "snake")
+            ? Boolean(ro0 && Number(ro0.seed) === Number(seed))
+            : seed === (spec.eval_seeds?.[0] ?? 0);
+          if (hasFrames && seedMatches) {
             stateObj.stepActivations = ro0.stepActivations || null;
-            paintFsLunarFrame(stateObj);
+            fsAdapter.apply(stateObj, ro0);
+            if (isSceneTask(taskId)) {
+              stateObj.rolloutReturn = ro0.return || (stateObj.summary ? stateObj.summary.primary_value : 0) || 0;
+              ensureSceneVisualResources(taskId, envParams).then(() => {
+                if (fsSimState === stateObj) fsAdapter.paint(stateObj);
+              });
+            }
+            fsAdapter.paint(stateObj);
             paintFsLiveNetworkStep(stateObj);
             renderFullscreenTelemetry(true);
-            if (!stateObj.stepActivations && fsViewMode === "split" && getEffectiveSimMode("lunarlander") === "client") {
+            if (isSceneTask(taskId)) {
+              upgradeFsSimRolloutForSplit(stateObj, false);
+            } else if (taskId === "halfcheetah") {
+              if ((hasWebGL2 && !stateObj.geom_poses) || (!stateObj.stepActivations && fsViewMode === "split" && getEffectiveSimMode("halfcheetah") === "client")) {
+                upgradeFsSimRolloutForSplit(stateObj, false);
+              } else if (hasWebGL2 && stateObj.geom_poses && !isFsGlReady()) {
+                ensureAssetScript(ASSET_URLS.mujocoGl).then(() => {
+                  if (fsSimState === stateObj) paintFsCheetahFrame(stateObj);
+                }).catch(() => {});
+              }
+            } else if (!stateObj.stepActivations && fsViewMode === "split" && getEffectiveSimMode(taskId) === "client") {
               upgradeFsSimRolloutForSplit(stateObj, false);
             }
           } else {
-            loadLunarFullscreenRollout(stateObj, seed, null);
-          }
-        } else if (taskId === "halfcheetah") {
-          const cached = getCachedControlEntry("halfcheetah", genome);
-          if (cached && cached.primary_rollout && cached.primary_rollout.frames && seed === (spec.eval_seeds?.[0] ?? 0)) {
-            stateObj.frames = cached.primary_rollout.frames;
-            stateObj.vxTrace = cached.primary_rollout.vx_trace || [];
-            stateObj.stepActivations = cached.primary_rollout.stepActivations || null;
-            stateObj.geom_specs = cached.primary_rollout.geom_specs || null;
-            stateObj.geom_poses = cached.primary_rollout.geom_poses || null;
-            paintFsCheetahFrame(stateObj);
-            paintFsLiveNetworkStep(stateObj);
-            renderFullscreenTelemetry(true);
-            // Upgrade cached primary rollout with full 3D MuJoCo geoms + activations on demand
-            if ((hasWebGL2 && !stateObj.geom_poses) || (!stateObj.stepActivations && fsViewMode === "split" && getEffectiveSimMode("halfcheetah") === "client")) {
-              upgradeFsSimRolloutForSplit(stateObj, false);
-            } else if (hasWebGL2 && stateObj.geom_poses && !isFsGlReady()) {
-              ensureAssetScript(ASSET_URLS.mujocoGl).then(() => {
-                if (fsSimState === stateObj) paintFsCheetahFrame(stateObj);
-              }).catch(() => {});
-            }
-          } else {
-            loadCheetahFullscreenRollout(stateObj, seed, null);
+            loadFullscreenRollout(stateObj, seed, null);
           }
         } else {
           setFsCanvasMode(false);
@@ -15817,10 +15915,10 @@
 
         function loop(now) {
           if (fsSimState !== stateObj || fullscreenModalEl.hidden) return;
-          if (isSceneTask(stateObj.taskId)) {
-            const poses = stateObj.body_poses || [];
-            if (stateObj.playing && !stateObj.loading && poses.length > 0) {
-              const lastIdx = poses.length - 1;
+          if (fsAdapter) {
+            const frames = fsAdapter.frameList(stateObj);
+            if (stateObj.playing && !stateObj.loading && frames.length > 0) {
+              const lastIdx = frames.length - 1;
               if (stateObj.step >= lastIdx) {
                 if (!stateObj.doneAtPerf) stateObj.doneAtPerf = now;
                 else if (now - stateObj.doneAtPerf >= 1100) {
@@ -15828,76 +15926,20 @@
                   stateObj.step = 0;
                   stateObj.lastStepPerf = now;
                   if (fsSimSeedSelect && fsSimSeedSelect.value === "random") {
-                    loadSceneFullscreenRollout(stateObj, selectedFullscreenSeed(), null);
+                    loadFullscreenRollout(stateObj, selectedFullscreenSeed(), null);
+                  } else if (fsAdapter.repaintOnWrap) {
+                    fsAdapter.paint(stateObj);
+                    paintFsLiveNetworkStep(stateObj);
+                    renderFullscreenTelemetry(true);
                   }
                 }
               } else {
-                const frameMs = stateObj.dt * Math.max(1, Number(stateObj.pose_stride || 1)) * 1000;
-                const delta = Math.min(3, Math.floor((now - stateObj.lastStepPerf) / frameMs));
+                const frameMs = fsAdapter.frameMs(stateObj);
+                const delta = Math.min(fsAdapter.maxDelta, Math.floor((now - stateObj.lastStepPerf) / frameMs));
                 if (delta > 0) {
                   stateObj.lastStepPerf += delta * frameMs;
                   stateObj.step = Math.min(lastIdx, stateObj.step + delta);
-                  paintFsSceneFrame(stateObj);
-                  paintFsLiveNetworkStep(stateObj);
-                  renderFullscreenTelemetry();
-                }
-              }
-            } else {
-              stateObj.lastStepPerf = now;
-            }
-            stateObj.raf = requestAnimationFrame(loop);
-            return;
-          }
-          if (stateObj.taskId === "lunarlander") {
-            if (stateObj.playing && !stateObj.loading && stateObj.frames.length > 0) {
-              const lastFrameIdx = stateObj.frames.length - 1;
-              if (stateObj.step >= lastFrameIdx) {
-                if (!stateObj.doneAtPerf) stateObj.doneAtPerf = now;
-                else if (now - stateObj.doneAtPerf >= 1100) {
-                  stateObj.doneAtPerf = 0;
-                  stateObj.step = 0;
-                  stateObj.lastStepPerf = now;
-                  if (fsSimSeedSelect && fsSimSeedSelect.value === "random") {
-                    loadLunarFullscreenRollout(stateObj, selectedFullscreenSeed(), null);
-                  }
-                }
-              } else {
-                const stepMs = stateObj.dt * 1000;
-                const delta = Math.min(4, Math.floor((now - stateObj.lastStepPerf) / stepMs));
-                if (delta > 0) {
-                  stateObj.lastStepPerf += delta * stepMs;
-                  stateObj.step = Math.min(lastFrameIdx, stateObj.step + delta);
-                  paintFsLunarFrame(stateObj);
-                  paintFsLiveNetworkStep(stateObj);
-                  renderFullscreenTelemetry();
-                }
-              }
-            } else {
-              stateObj.lastStepPerf = now;
-            }
-            stateObj.raf = requestAnimationFrame(loop);
-            return;
-          }
-          if (stateObj.taskId === "halfcheetah") {
-            if (stateObj.playing && !stateObj.loading && stateObj.frames.length > 0) {
-              const lastFrameIdx = stateObj.frames.length - 1;
-              if (stateObj.step >= lastFrameIdx) {
-                if (!stateObj.doneAtPerf) stateObj.doneAtPerf = now;
-                else if (now - stateObj.doneAtPerf >= 1100) {
-                  stateObj.doneAtPerf = 0;
-                  stateObj.step = 0;
-                  stateObj.lastStepPerf = now;
-                  if (fsSimSeedSelect && fsSimSeedSelect.value === "random") {
-                    loadCheetahFullscreenRollout(stateObj, selectedFullscreenSeed(), null);
-                  }
-                }
-              } else {
-                const stepMs = stateObj.dt * 1000;
-                const delta = Math.min(3, Math.floor((now - stateObj.lastStepPerf) / stepMs));
-                if (delta > 0) {
-                  stateObj.lastStepPerf += delta * stepMs;
-                  stateObj.step = Math.min(lastFrameIdx, stateObj.step + delta);
-                  paintFsCheetahFrame(stateObj);
+                  fsAdapter.paint(stateObj);
                   paintFsLiveNetworkStep(stateObj);
                   renderFullscreenTelemetry();
                 }
@@ -16132,7 +16174,7 @@
         renderFullscreenVotes();
       }
 
-      function openFullscreen(idx, initialView = "sim") {
+      function hydrateFullscreenSpecs() {
         ensureDeferredUiStyles();
         ensureFullTaskSpecs().then(() => {
           fsTelemetryParts = null;
@@ -16145,6 +16187,10 @@
             paintFsLiveNetworkStep(fsSimState);
           }
         }).catch(() => {});
+      }
+
+      function openFullscreen(idx, initialView = "sim") {
+        hydrateFullscreenSpecs();
         fullscreenNode = null;
         fullscreenIdx = idx;
         fsViewMode = initialView === "net" || initialView === "split" ? initialView : "sim";
@@ -16153,18 +16199,7 @@
       }
 
       function openFullscreenNode(goal, node, initialView = "sim") {
-        ensureDeferredUiStyles();
-        ensureFullTaskSpecs().then(() => {
-          fsTelemetryParts = null;
-          if (!fullscreenModalEl.hidden && fsSimState) {
-            if (fsSimState.taskId === "halfcheetah" && hasGenomePayload(fsSimState.genome)) {
-              fsSimState.decoded = decodePolicyForTask(fsSimState.genome, fsSimState.taskId);
-            }
-            renderFullscreenNudgeButtons(fsSimState.taskId);
-            renderFullscreenTelemetry(true);
-            paintFsLiveNetworkStep(fsSimState);
-          }
-        }).catch(() => {});
+        hydrateFullscreenSpecs();
         fullscreenIdx = null;
         fullscreenNode = {
           goalName: goal.name || "Archive",
@@ -16223,16 +16258,8 @@
       }
       function applyFullscreenNudge(nudgeId) {
         if (!fsSimState) return;
-        if (isSceneTask(fsSimState.taskId)) {
-          loadSceneFullscreenRollout(fsSimState, fsSimState.seed, nudgeId);
-          return;
-        }
-        if (fsSimState.taskId === "lunarlander") {
-          loadLunarFullscreenRollout(fsSimState, fsSimState.seed, nudgeId);
-          return;
-        }
-        if (fsSimState.taskId === "halfcheetah") {
-          loadCheetahFullscreenRollout(fsSimState, fsSimState.seed, nudgeId);
+        if (getFullscreenRolloutAdapter(fsSimState.taskId)) {
+          loadFullscreenRollout(fsSimState, fsSimState.seed, nudgeId);
           return;
         }
         if (fsSimState.terminated) return;
@@ -16274,6 +16301,15 @@
               const status = res.solved ? "SOLVED" : (res.tier === "mid" ? "Walking gait" : "Unconverged");
               fsHeldoutStatusEl.textContent =
                 `10 held-out seeds: mean ${res.primary_display} · dist ${Number(res.mean_distance || 0).toFixed(2)}m · steps ${Number(res.mean_steps || 0).toFixed(0)}/${maxSteps} · ${status}${dists.length ? ` · [${dists.join(", ")}]` : ""}`;
+            } else if (targetTask === "snake") {
+              const applesList = res.apples_per_seed || [];
+              const wonCnt = Number(res.won_count || 0);
+              const nSeeds = applesList.length || HELD_OUT_EVAL_SEEDS.length;
+              const status = res.solved
+                ? `SOLVED (${wonCnt}/${nSeeds} board clears)`
+                : (Number(res.mean_apples || 0) >= 2.0 ? `Foraging (${Number(res.mean_apples || 0).toFixed(1)} apples avg)` : "Unconverged");
+              fsHeldoutStatusEl.textContent =
+                `10 held-out seeds: mean ${res.primary_display} · max ${Number(res.max_apples || 0)} apples · ${status} · apples=[${applesList.join(", ")}]`;
             } else if (targetTask === "lunarlander") {
               const rets = res.returns_per_seed || [];
               const landed = Number(res.landed_count || 0);
