@@ -37,6 +37,7 @@ class TrustPolicyConfig:
     spot_check_rate: float = 0.15
     shard_shuffle: bool = True
     max_attestations: int = 5
+    stale_pending_sec: float = 15.0
 
     def to_client_dict(self) -> dict[str, object]:
         return {
@@ -352,6 +353,7 @@ _TRUST_FIELDS: tuple[tuple[str, str, float | None, float | None], ...] = (
     ("spot_check_rate", "DET_CROWD_SPOT_CHECK_RATE", 0.0, 1.0),
     ("shard_shuffle", "DET_CROWD_SHARD_SHUFFLE", None, None),
     ("max_attestations", "DET_CROWD_MAX_ATTESTATIONS", 1, 20),
+    ("stale_pending_sec", "DET_CROWD_STALE_PENDING_SEC", 0.0, 300.0),
 )
 
 

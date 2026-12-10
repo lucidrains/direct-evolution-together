@@ -50,6 +50,7 @@ from direct_evolution_together.crowd_trust import (
     count_verified_population,
     fetch_room_evals,
     get_cached_gen_eval_state,
+    get_verified_genome_hashes,
     is_contributor_quarantined,
     reconcile_pending_evals_for_quorum,
     reset_goal_shard_state,
@@ -1483,17 +1484,15 @@ def _get_live_room_peer_count(
     *,
     goal: str = "",
     island_id: int | None = None,
-    timeout_sec: float = 1.5,
+    timeout_sec: float = 3.0,
 ) -> int | None:
     """Return active WS peer count in `room` (or on `(goal, island_id)`) when WS server is active."""
     clean_goal = (goal or "").strip()
     eff_iid = max(0, int(island_id or 0))
     if ws_bridge.is_running():
         if clean_goal:
-            cnt = int(mummy_ws.get_island_peer_count(room, clean_goal, eff_iid))
-            return cnt if cnt >= 1 else None
-        cnt = int(mummy_ws.get_room_peer_count(room))
-        return cnt if cnt >= 1 else None
+            return max(0, int(mummy_ws.get_island_peer_count(room, clean_goal, eff_iid)))
+        return max(0, int(mummy_ws.get_room_peer_count(room)))
     qparts: list[str] = []
     if clean_goal:
         qparts.append(f"goal={urllib.parse.quote(clean_goal, safe='')}")
@@ -1504,8 +1503,7 @@ def _get_live_room_peer_count(
         "GET", f"/internal/room-peers/{urllib.parse.quote(room, safe='')}{qs}", timeout=timeout_sec
     ):
         try:
-            cnt = int(data.get("peers", 0))
-            return cnt if cnt >= 1 else None
+            return max(0, int(data.get("peers", 0)))
         except (TypeError, ValueError):
             pass
     return None
@@ -1518,7 +1516,7 @@ def _notify_goal_sim_progress(
     verified_count: int,
     *,
     island_id: int = 0,
-    timeout_sec: float = 1.5,
+    timeout_sec: float = 3.0,
 ) -> str:
     eff_iid = max(0, int(island_id))
     if ws_bridge.is_running():
@@ -1560,7 +1558,7 @@ def _sync_goal_sim_phase(
         goal_index = _get_cached_goal_index(room, target, island_id=eff_iid)
     if not goal_index.hashes:
         return 0, ""
-    verified_hashes, _ = get_cached_gen_eval_state(room, goal_name, generation, island_id=eff_iid)
+    verified_hashes = get_verified_genome_hashes(room, goal_name, generation, island_id=eff_iid)
     verified_in_pop = count_verified_population(verified_hashes, goal_index.hashes, goal_index.hash_set)
     phase = _notify_goal_sim_progress(room, goal_name, generation, verified_in_pop, island_id=eff_iid)
     return verified_in_pop, phase
@@ -2208,7 +2206,7 @@ def api_crowd_claim(request: HttpRequest, room: str) -> JsonResponse:
     pop_total = len(stubs)
 
     if is_contributor_quarantined(room, cid):
-        done_set, _ = get_cached_gen_eval_state(room, goal_name, generation, island_id=island_id)
+        done_set = get_verified_genome_hashes(room, goal_name, generation, island_id=island_id)
         completed_cnt = count_verified_population(done_set, g_index.hashes, g_index.hash_set)
         chosen_idxs: list[int] = []
     else:
@@ -2288,11 +2286,14 @@ def api_crowd_evals(request: HttpRequest, room: str) -> HttpResponse:
     sharded = False
     goal_phase = ""
     completed_count: int | None = None
+    server_generation: int | None = None
     if goal_name:
         g_obj = _goal_from_snap(
             _fetch_room_snapshot(room, goal_name, head_only=True, island_id=island_id), goal_name
         )
-        if g_obj is not None and int(g_obj.get("generation", -1)) == generation:
+        if g_obj is not None:
+            server_generation = int(g_obj.get("generation", 0))
+        if g_obj is not None and server_generation == generation:
             g_index = _get_cached_goal_index(room, g_obj, island_id=island_id)
             g_stubs = g_index.stubs
             spec = get_task_spec(str(g_obj.get("task") or "image"))
@@ -2304,18 +2305,15 @@ def api_crowd_evals(request: HttpRequest, room: str) -> HttpResponse:
     live_peers = _get_live_room_peer_count(room, goal=goal_name, island_id=island_id)
     eff_quorum = resolve_effective_quorum(cfg, active_peers=live_peers, sharded=sharded)
     if goal_name and g_index is not None and goal_phase == "simulating":
-        promoted = (
-            reconcile_pending_evals_for_quorum(
-                room=room,
-                goal=goal_name,
-                generation=generation,
-                island_id=island_id,
-                active_peers=live_peers,
-                sharded=sharded,
-                genome_hashes=g_index.hashes,
-            )
-            if eff_quorum <= 1
-            else []
+        promoted = reconcile_pending_evals_for_quorum(
+            room=room,
+            goal=goal_name,
+            generation=generation,
+            island_id=island_id,
+            active_peers=live_peers,
+            sharded=sharded,
+            genome_hashes=g_index.hashes,
+            stale_pending_sec=cfg.stale_pending_sec,
         )
         if promoted:
             _broadcast_room_event(
@@ -2336,10 +2334,11 @@ def api_crowd_evals(request: HttpRequest, room: str) -> HttpResponse:
             if next_phase:
                 goal_phase = next_phase
         else:
-            verified_hashes, _ = get_cached_gen_eval_state(room, goal_name, generation, island_id=island_id)
+            verified_hashes = get_verified_genome_hashes(room, goal_name, generation, island_id=island_id)
             v_pop = count_verified_population(verified_hashes, g_index.hashes, g_index.hash_set)
             completed_count = v_pop
-            if v_pop >= len(g_index.hashes) > 0:
+            srv_sim = int((g_obj or {}).get("sim_completed", 0) or 0)
+            if v_pop >= len(g_index.hashes) > 0 or v_pop > srv_sim:
                 completed_count, next_phase = _sync_goal_sim_phase(
                     room, goal_name, generation, island_id=island_id, goal_index=g_index
                 )
@@ -2364,7 +2363,7 @@ def api_crowd_evals(request: HttpRequest, room: str) -> HttpResponse:
         agg = agg_qs.aggregate(cnt=Count("id"), v_cnt=Count("id", filter=Q(status="verified")), mx=Max("updated_at"))
         mx_dt = agg.get("mx")
         mx_ns = int(mx_dt.timestamp() * 1_000_000) if mx_dt is not None else 0
-        etag_basis = f"{room}|{goal_name}|{island_id}|{generation}|{int(trusted_only)}|{int(active_only)}|{int(sharded)}|{eff_quorum}|{goal_phase}|{len(g_stubs)}|{agg.get('cnt') or 0}|{agg.get('v_cnt') or 0}|{mx_ns}|{cid}"
+        etag_basis = f"{room}|{goal_name}|{island_id}|{generation}|{server_generation}|{int(trusted_only)}|{int(active_only)}|{int(sharded)}|{eff_quorum}|{goal_phase}|{completed_count}|{len(g_stubs)}|{agg.get('cnt') or 0}|{agg.get('v_cnt') or 0}|{mx_ns}|{cid}"
         fast_etag = f'W/"{hashlib.sha1(etag_basis.encode("utf-8")).hexdigest()[:16]}{etag_suffix}"'
         if request.headers.get("If-None-Match") == fast_etag:
             not_mod = HttpResponseNotModified()
@@ -2406,6 +2405,8 @@ def api_crowd_evals(request: HttpRequest, room: str) -> HttpResponse:
         payload_obj["phase"] = goal_phase
     if completed_count is not None:
         payload_obj["completed_count"] = completed_count
+    if server_generation is not None:
+        payload_obj["server_generation"] = server_generation
     raw_bytes = json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
     etag = fast_etag or f'W/"{hashlib.sha1(raw_bytes).hexdigest()[:16]}{etag_suffix}"'
     if not cid_is_new and request.headers.get("If-None-Match") == etag:
@@ -2470,7 +2471,9 @@ def api_crowd_results(request: HttpRequest, room: str) -> JsonResponse:
     items = list(outcome["items"])
     changed_items = list(outcome.get("changed_items") or [])
     active_gen_idx = g_idx if goal_obj is not None and int(goal_obj.get("generation", -1)) == generation else None
-    if active_gen_idx is not None and int(outcome.get("quorum", trust_cfg.quorum)) <= 1:
+    if active_gen_idx is not None and (
+        int(outcome.get("quorum", trust_cfg.quorum)) <= 1 or trust_cfg.stale_pending_sec > 0
+    ):
         promoted = reconcile_pending_evals_for_quorum(
             room=room,
             goal=goal_name,
@@ -2479,6 +2482,7 @@ def api_crowd_results(request: HttpRequest, room: str) -> JsonResponse:
             active_peers=live_peers,
             sharded=is_sharded,
             genome_hashes=active_gen_idx.hashes,
+            stale_pending_sec=trust_cfg.stale_pending_sec,
         )
         if promoted:
             seen_changed = {str(it.get("hash") or "") for it in changed_items if isinstance(it, dict)}
@@ -2518,7 +2522,7 @@ def api_crowd_results(request: HttpRequest, room: str) -> JsonResponse:
         }
         for it in items
     ]
-    resp = JsonResponse({
+    resp_body: dict[str, object] = {
         "ok": True,
         "accepted": len(ack_items),
         "island_id": island_id,
@@ -2533,7 +2537,10 @@ def api_crowd_results(request: HttpRequest, room: str) -> JsonResponse:
         "quarantined": outcome["quarantined"],
         "items": ack_items,
         "rankings": rankings,
-    })
+    }
+    if goal_obj is not None:
+        resp_body["server_generation"] = int(goal_obj.get("generation", generation))
+    resp = JsonResponse(resp_body)
     return _attach_contributor_cookie(resp, cid, cid_is_new)
 
 

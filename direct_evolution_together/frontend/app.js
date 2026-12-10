@@ -1762,16 +1762,27 @@
 
       function countGoalCrowdProgress(goal) {
         if (!goal) return { total: 0, verified: 0, done: 0 };
+        const genomes = Array.isArray(goal.genomes) ? goal.genomes : [];
         const total = typeof goal.population_size === "number"
           ? goal.population_size
-          : (Array.isArray(goal.genomes) ? goal.genomes.length : 0);
-        const prefix = islandScopePrefix(goal.name, goal.generation, getGoalIslandId(goal));
+          : genomes.length;
+        const iid = getGoalIslandId(goal);
+        const prefix = islandScopePrefix(goal.name, goal.generation, iid);
         let cacheVerified = 0;
         let cacheDone = 0;
-        for (const [k, ent] of crowdEvalCache.entries()) {
-          if (!k.startsWith(prefix) || !ent) continue;
-          if (ent.summary) cacheDone += 1;
-          if (ent.trust && ent.trust.status === "verified") cacheVerified += 1;
+        if (genomes.length > 0 && goal.genomes_loaded !== false) {
+          for (let i = 0; i < genomes.length; i++) {
+            const ent = getCrowdTrustEntry(goal.name, goal.generation, genomes[i], iid);
+            if (!ent) continue;
+            if (ent.summary) cacheDone += 1;
+            if (ent.trust && ent.trust.status === "verified") cacheVerified += 1;
+          }
+        } else {
+          for (const [k, ent] of crowdEvalCache.entries()) {
+            if (!k.startsWith(prefix) || !ent) continue;
+            if (ent.summary) cacheDone += 1;
+            if (ent.trust && ent.trust.status === "verified") cacheVerified += 1;
+          }
         }
         const serverDone = Math.max(0, Number(goal.sim_completed || 0));
         const verified = Math.min(total, Math.max(cacheVerified, serverDone));
@@ -1997,6 +2008,7 @@
           const res = await callSimWorkerSlot(slot, "init", {
             task_specs: taskSpecs,
             basePath,
+            assetVer,
             mujoco_wasm_url: mujocoWasmUrl,
             cheetahXmlUrl: `${basePath}/assets/half_cheetah.xml?v=${assetVer}`,
             wasmModule: sharedMod || null,
@@ -2422,6 +2434,12 @@
       function syncGoalPhaseFromCrowdResponse(goal, data, reqGen, reqIid) {
         if (!goal || !data || !data.ok) return;
         if (goal.generation !== reqGen || getGoalIslandId(goal) !== reqIid) return;
+        if (typeof data.server_generation === "number" && data.server_generation > Number(goal.generation || 0)) {
+          if (typeof requestGoalSelection === "function") {
+            requestGoalSelection(goal.name, true);
+          }
+          return;
+        }
         const prevPhase = goal.phase;
         const prevEvolving = Boolean(goal.evolving);
         const srvDone = typeof data.goal_verified_count === "number"
@@ -2449,7 +2467,12 @@
         const iid = getGoalIslandId(goal);
         const url = `${basePath}/api/rooms/${encodeURIComponent(roomName)}/crowd/evals/?goal=${encodeURIComponent(goal.name)}&island_id=${encodeURIComponent(iid)}&generation=${encodeURIComponent(reqGen)}&active_only=1`;
         try {
-          const res = await fetch(url);
+          const fetchOpts = {};
+          if (goal.phase === "simulating") fetchOpts.cache = "no-store";
+          if (typeof clientCid === "string" && clientCid) {
+            fetchOpts.headers = { "X-Crowd-Peer": clientCid };
+          }
+          const res = await fetch(url, fetchOpts);
           const data = await res.json().catch(() => ({}));
           if (res.ok && data.ok && Array.isArray(data.items)) {
             goal._lastCrowdFetchGen = reqGen;
@@ -2469,12 +2492,16 @@
         const reqGen = goal.generation;
         const iid = getGoalIslandId(goal);
         try {
+          const headers = {
+            "Content-Type": "application/json",
+            "X-CSRFToken": csrfToken,
+          };
+          if (typeof clientCid === "string" && clientCid) {
+            headers["X-Crowd-Peer"] = clientCid;
+          }
           const res = await fetch(`${basePath}/api/rooms/${encodeURIComponent(roomName)}/crowd/results/`, {
             method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "X-CSRFToken": csrfToken,
-            },
+            headers,
             body: JSON.stringify({
               goal: goal.name,
               island_id: iid,
@@ -6998,6 +7025,10 @@
         if (!goal || goal !== goalsByName.get(activeGoalName)) return;
         updateVoteCards();
         if (!isSwipeViewActive(goal)) return;
+        const expectedGoalKey = `${goal.name}:${goal.generation}`;
+        if (typeof syncSwipeQueue === "function" && swipeState.goalKey !== expectedGoalKey) {
+          syncSwipeQueue(goal, true);
+        }
         const unlockedVoting = prevPhase === "simulating" && goal.phase === "voting";
         const phaseChanged = prevPhase !== goal.phase || prevEvolving !== Boolean(goal.evolving);
         const hasWaitCard = Boolean(swipeDeckWrapEl && swipeDeckWrapEl.querySelector(".focus-wait-card"));
@@ -8013,6 +8044,7 @@
       }
 
       let crowdHydrateToken = 0;
+      let crowdHydrateInFlight = false;
       let simPhasePollTimer = 0;
 
       function clearSimPhasePollTimer() {
@@ -8024,7 +8056,9 @@
 
       async function hydrateCrowdControlGoal(goalSnap, cardRefs, renderer, maxSteps, spec, renderTokenSnap, retryAttempt = 0) {
         const hydrateToken = ++crowdHydrateToken;
+        crowdHydrateInFlight = true;
         clearSimPhasePollTimer();
+        try {
         const taskId = goalTaskId(goalSnap);
         const envParams = goalSnap.env_params || null;
         const evalSeeds = goalEvalSeeds(taskId, goalSnap) || spec.eval_seeds || [0, 1];
@@ -8177,12 +8211,24 @@
           const entries = pendingCrowdPosts.splice(0, pendingCrowdPosts.length);
           const batch = entries.map((e) => e.item);
           crowdPostChain = crowdPostChain.then(async () => {
-            if (isStale()) return;
+            if (isStale()) {
+              for (const e of entries) crowdSubmittedKeys.delete(e.subKey);
+              return;
+            }
             const ack = await postCrowdRoomResults(goalSnap, batch);
             if (!ack) {
               hadPostFailure = true;
               for (const e of entries) crowdSubmittedKeys.delete(e.subKey);
               return;
+            }
+            if (!ack.quarantined && Array.isArray(ack.items)) {
+              const ackHashes = new Set(ack.items.map((it) => it && it.hash).filter(Boolean));
+              for (const e of entries) {
+                if (!ackHashes.has(e.item.hash)) {
+                  hadPostFailure = true;
+                  crowdSubmittedKeys.delete(e.subKey);
+                }
+              }
             }
             if (!isStale()) syncCrowdBadgesInDom(goalSnap);
           }).catch(() => {
@@ -8193,21 +8239,38 @@
 
         const scheduleSimPhaseWatch = () => {
           if (isStale() || !crowdEnabled || !goalSnap.sim_phase_enabled || goalSnap.phase !== "simulating" || sharded) return;
-          if (hadPostFailure && retryAttempt < 4) {
+          if (hadPostFailure) {
+            const delayMs = Math.min(8000, 1500 * (retryAttempt + 1));
             simPhasePollTimer = setTimeout(() => {
               simPhasePollTimer = 0;
               if (isStale() || goalSnap.phase !== "simulating") return;
               hydrateCrowdControlGoal(goalSnap, cardRefs, renderer, maxSteps, spec, renderTokenSnap, retryAttempt + 1).catch(() => {});
-            }, 1800 * (retryAttempt + 1));
+            }, delayMs);
             return;
           }
-          // Poll crowd evals while awaiting multi-peer quorum so peer disconnects or missed WS broadcasts still unlock voting.
+          // Poll crowd evals while awaiting multi-peer quorum or server phase reconciliation,
+          // and auto-heal if any candidates are missing on the server (e.g. after a dropped post/reconnect).
           const pollOnce = async () => {
             simPhasePollTimer = 0;
             if (isStale() || goalSnap.phase !== "simulating") return;
             await fetchCrowdRoomEvals(goalSnap);
             if (isStale() || goalSnap.phase !== "simulating") return;
             syncCrowdBadgesInDom(goalSnap);
+            if (!crowdContributorState.quarantined && Array.isArray(evalRefs) && evalRefs.length > 0) {
+              let missingFromServer = false;
+              for (const r of evalRefs) {
+                const ce = getCrowdTrustEntry(goalSnap.name, goalSnap.generation, r.genome);
+                if (!ce || !ce.summary) {
+                  const sha = getKnownGenomeSha(r.genome);
+                  if (sha) crowdSubmittedKeys.delete(`${scopePfx}${sha}`);
+                  missingFromServer = true;
+                }
+              }
+              if (missingFromServer) {
+                hydrateCrowdControlGoal(goalSnap, cardRefs, renderer, maxSteps, spec, renderTokenSnap, retryAttempt + 1).catch(() => {});
+                return;
+              }
+            }
             simPhasePollTimer = setTimeout(pollOnce, 2500);
           };
           simPhasePollTimer = setTimeout(pollOnce, 2500);
@@ -8253,6 +8316,9 @@
         }
 
         const runnableRefs = missingRefs.filter((r) => hasGenomePayload(r.genome));
+        if (runnableRefs.length < missingRefs.length) {
+          hadPostFailure = true;
+        }
         if (!runnableRefs.length) {
           missingRefs.forEach((r) => {
             if (r.simBadge) {
@@ -8344,6 +8410,8 @@
               r.simBadge.title = (chunkErr && chunkErr.message) ? String(chunkErr.message) : "WASM simulation failed";
               if (r.card) r.card.classList.remove("is-awaiting-eval");
               return;
+            } else if (!eff) {
+              hadPostFailure = true;
             }
             if (r.card) syncCardLoadingState(r.card, taskId, eff, envParams);
             if (ent) {
@@ -8365,6 +8433,9 @@
           flushCrowdPostsAsync();
           await crowdPostChain;
           scheduleSimPhaseWatch();
+        }
+        } finally {
+          if (hydrateToken === crowdHydrateToken) crowdHydrateInFlight = false;
         }
       }
 
@@ -9760,6 +9831,20 @@
               }
             }, 3500);
           }
+          const curG = activeGoalName ? goalsByName.get(activeGoalName) : null;
+          if (curG && curG.sim_phase_enabled && curG.phase === "simulating" && !isGoalSharded(curG)) {
+            fetchCrowdRoomEvals(curG).then(() => {
+              if (
+                goalsByName.get(activeGoalName) === curG &&
+                curG.phase === "simulating" &&
+                !crowdHydrateInFlight &&
+                !simPhasePollTimer
+              ) {
+                activeGoalRenderToken += 1;
+                renderActiveGoal(true);
+              }
+            }).catch(() => {});
+          }
         }
       });
 
@@ -10049,7 +10134,11 @@
                 renderActiveGoal(true);
                 setPopulationLoading(false);
                 if (focusMode && genAdvanced) {
-                  showFocusGenToast(`Generation ${g.generation} ready \u2014 keep swiping!`);
+                  if (g.sim_phase_enabled && g.phase === "simulating") {
+                    showFocusGenToast(`Generation ${g.generation} simulating...`);
+                  } else {
+                    showFocusGenToast(`Generation ${g.generation} ready \u2014 keep swiping!`);
+                  }
                 } else if (focusMode && unlockedVoting) {
                   showFocusGenToast(`Gen ${g.generation} verified \u2014 voting open!`);
                 }
@@ -10203,7 +10292,11 @@
         } else if (data.type === "votes_updated") {
           const g = goalsByName.get(data.goal);
           const vIid = typeof data.island_id === "number" ? data.island_id : getGoalIslandId(g);
-          if (g && getGoalIslandId(g) === vIid) {
+          if (
+            g &&
+            getGoalIslandId(g) === vIid &&
+            (typeof data.generation !== "number" || data.generation === g.generation)
+          ) {
             const prevVotes = Array.isArray(g.votes) ? g.votes : null;
             const prevPhase = g.phase;
             const prevEvolving = Boolean(g.evolving);
@@ -10398,6 +10491,9 @@
             socket = null;
           }
           stopClientHeartbeat();
+          for (const [, waiter] of Array.from(pendingWsGenomeHydrations.entries())) {
+            waiter.resolve(false);
+          }
           if (isPageUnloading) return;
           setConnected(false);
           for (const g of goalsByName.values()) {

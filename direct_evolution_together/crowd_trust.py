@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
+from datetime import timedelta
 import json
 import math
 import statistics
@@ -10,6 +11,7 @@ import time
 from typing import Iterable, Sequence
 
 from django.db import OperationalError, transaction
+from django.db.models import Count, Max, Q
 from django.utils import timezone
 
 from direct_evolution_together._utils import rename_legacy_keys, safe_finite_float
@@ -609,11 +611,16 @@ def reconcile_pending_evals_for_quorum(
     active_peers: int | None = None,
     sharded: bool = False,
     genome_hashes: Iterable[str] | None = None,
+    stale_pending_sec: float | None = None,
+    max_db_retries: int = 4,
+    retry_backoff_sec: float = 0.02,
 ) -> list[dict]:
-    """Promote uncontested pending attestations when effective quorum drops to 1 (e.g. co-peer disconnected)."""
+    """Promote uncontested pending attestations when quorum drops to 1 or a co-peer stalls past grace period."""
     trust_cfg = get_config().trust
     eff_quorum = resolve_effective_quorum(trust_cfg, active_peers=active_peers, sharded=sharded)
-    if eff_quorum > 1:
+    eff_stale_sec = float(stale_pending_sec) if stale_pending_sec is not None else 0.0
+    stale_only = eff_quorum > 1
+    if stale_only and eff_stale_sec <= 0.0:
         return []
     eff_island = max(0, int(island_id))
     hash_filter = {str(h) for h in genome_hashes if h} if genome_hashes is not None else None
@@ -621,48 +628,87 @@ def reconcile_pending_evals_for_quorum(
         return []
 
     promoted: list[dict] = []
-    with SQLITE_SYNC_LOCK, transaction.atomic():
-        qs = ExternalEvalResult.objects.filter(
-            room=room,
-            goal=goal,
-            island_id=eff_island,
-            generation=generation,
-            status="pending",
-        )
-        if hash_filter is not None:
-            qs = qs.filter(genome_hash__in=hash_filter)
-        rows = list(qs)
-        if not rows:
-            return []
-        now = timezone.now()
-        dirty: list[ExternalEvalResult] = []
-        for row in rows:
-            atts = _loads_safe(row.attestations_json, list)
-            if not atts:
-                continue
-            cluster = _find_best_cluster(atts, trust_cfg)
-            if len(cluster) < eff_quorum:
-                continue
-            existing_payload = _loads_safe(row.payload_json, dict)
-            eff_summary = _aggregate_cluster(cluster, trust_cfg)
-            entry: dict[str, object] = {
-                **existing_payload,
-                "hash": row.genome_hash,
-                "summary": eff_summary,
-                "trust": {
-                    "status": "verified",
-                    "attestations": len(cluster),
-                    "quorum": eff_quorum,
-                    "authority": bool(existing_payload.get("trust", {}).get("authority")),
-                },
-            }
-            row.status = "verified"
-            row.payload_json = json.dumps(entry, separators=(",", ":"))
-            row.updated_at = now
-            dirty.append(row)
-            promoted.append(entry)
-        if dirty:
-            ExternalEvalResult.objects.bulk_update(dirty, ["status", "payload_json", "updated_at"])
+    for attempt in range(max_db_retries):
+        promoted.clear()
+        try:
+            with SQLITE_SYNC_LOCK, transaction.atomic():
+                now = timezone.now()
+                qs = ExternalEvalResult.objects.filter(
+                    room=room,
+                    goal=goal,
+                    island_id=eff_island,
+                    generation=generation,
+                    status="pending",
+                )
+                if hash_filter is not None:
+                    qs = qs.filter(genome_hash__in=hash_filter)
+                if stale_only:
+                    qs = qs.filter(updated_at__lte=now - timedelta(seconds=eff_stale_sec))
+                rows = list(qs)
+                if not rows:
+                    return []
+
+                parsed_rows: list[tuple[ExternalEvalResult, list[dict], list[dict]]] = []
+                candidate_cids: set[str] = set()
+                for row in rows:
+                    atts = _loads_safe(row.attestations_json, list)
+                    if not atts:
+                        continue
+                    cluster = _find_best_cluster(atts, trust_cfg)
+                    if not cluster:
+                        continue
+                    if stale_only:
+                        # Only auto-promote uncontested pending rows (never disputed/split attestations).
+                        if len(cluster) != len(atts):
+                            continue
+                    elif len(cluster) < eff_quorum:
+                        continue
+                    parsed_rows.append((row, atts, cluster))
+                    for att in cluster:
+                        cid = str(att.get("cid") or "")
+                        if cid and not cid.startswith("worker:"):
+                            candidate_cids.add(cid)
+
+                quarantined_cids: set[str] = set()
+                if stale_only and candidate_cids:
+                    for c_row in ContributorTrust.objects.filter(
+                        room=room, contributor_id__in=candidate_cids
+                    ).values("contributor_id", "quarantined", "reputation"):
+                        if c_row["quarantined"] or float(c_row["reputation"]) < trust_cfg.min_trusted_reputation:
+                            quarantined_cids.add(str(c_row["contributor_id"]))
+
+                dirty: list[ExternalEvalResult] = []
+                for row, _atts, cluster in parsed_rows:
+                    if stale_only and any(str(att.get("cid") or "") in quarantined_cids for att in cluster):
+                        continue
+                    existing_payload = _loads_safe(row.payload_json, dict)
+                    eff_summary = _aggregate_cluster(cluster, trust_cfg)
+                    trust_meta: dict[str, object] = {
+                        "status": "verified",
+                        "attestations": len(cluster),
+                        "quorum": len(cluster) if stale_only else eff_quorum,
+                        "authority": bool(existing_payload.get("trust", {}).get("authority")),
+                    }
+                    if stale_only:
+                        trust_meta["stale_promoted"] = True
+                    entry: dict[str, object] = {
+                        **existing_payload,
+                        "hash": row.genome_hash,
+                        "summary": eff_summary,
+                        "trust": trust_meta,
+                    }
+                    row.status = "verified"
+                    row.payload_json = json.dumps(entry, separators=(",", ":"))
+                    row.updated_at = now
+                    dirty.append(row)
+                    promoted.append(entry)
+                if dirty:
+                    ExternalEvalResult.objects.bulk_update(dirty, ["status", "payload_json", "updated_at"])
+            break
+        except OperationalError as exc:
+            if "locked" not in str(exc).lower() or attempt == max_db_retries - 1:
+                raise
+            time.sleep(retry_backoff_sec * (attempt + 1))
 
     if promoted:
         _record_shard_eval_updates(room, goal, generation, promoted, island_id=eff_island)
@@ -759,6 +805,7 @@ def fetch_room_evals(
 class _GenEvalCache:
     verified: set[str] = field(default_factory=set)
     evals: dict[str, dict] = field(default_factory=dict)
+    db_sig: tuple[int, int, int, int] = (0, 0, 0, 0)
 
 
 _SHARD_LOCK = threading.Lock()
@@ -796,6 +843,57 @@ def is_contributor_quarantined(room: str, contributor_id: str) -> bool:
     return bool(row and (row["quarantined"] or float(row["reputation"]) < min_rep))
 
 
+def get_verified_genome_hashes(
+    room: str,
+    goal: str,
+    generation: int,
+    *,
+    island_id: int = 0,
+) -> set[str]:
+    """Return authoritative verified genome hashes directly from SQLite (multi-worker safe)."""
+    eff_island = max(0, int(island_id))
+    with SQLITE_SYNC_LOCK:
+        return {
+            str(gh)
+            for gh in ExternalEvalResult.objects.filter(
+                room=room,
+                goal=goal,
+                island_id=eff_island,
+                generation=generation,
+                status="verified",
+            ).values_list("genome_hash", flat=True)
+            if gh
+        }
+
+
+def _fetch_gen_eval_db_sig(
+    room: str,
+    goal: str,
+    eff_island: int,
+    generation: int,
+) -> tuple[int, int, int, int]:
+    """O(1) indexed freshness signature so multi-worker caches never diverge from SQLite."""
+    agg = ExternalEvalResult.objects.filter(
+        room=room,
+        goal=goal,
+        island_id=eff_island,
+        generation=generation,
+    ).aggregate(
+        cnt=Count("id"),
+        v_cnt=Count("id", filter=Q(status="verified")),
+        mx_id=Max("id"),
+        mx_at=Max("updated_at"),
+    )
+    mx_dt = agg.get("mx_at")
+    mx_ns = int(mx_dt.timestamp() * 1_000_000) if mx_dt is not None else 0
+    return (
+        int(agg.get("cnt") or 0),
+        int(agg.get("v_cnt") or 0),
+        int(agg.get("mx_id") or 0),
+        mx_ns,
+    )
+
+
 def _ensure_gen_eval_state(
     room: str,
     goal: str,
@@ -806,21 +904,25 @@ def _ensure_gen_eval_state(
 ) -> _GenEvalCache:
     eff_island = max(0, int(island_id))
     key = (room, goal, eff_island, int(generation))
-    with _SHARD_LOCK:
-        if (st := _GEN_EVAL_STATE.get(key)) is not None:
-            return st
+    with SQLITE_SYNC_LOCK:
+        cur_sig = _fetch_gen_eval_db_sig(room, goal, eff_island, generation)
+        with _SHARD_LOCK:
+            if (st := _GEN_EVAL_STATE.get(key)) is not None and st.db_sig == cur_sig:
+                return st
+        if cur_sig[0] == 0:
+            rows = []
+        else:
+            rows = list(
+                ExternalEvalResult.objects.filter(
+                    room=room,
+                    goal=goal,
+                    island_id=eff_island,
+                    generation=generation,
+                ).values_list("genome_hash", "status", "payload_json")
+            )
 
     verified: set[str] = set()
     evals: dict[str, dict] = {}
-    with SQLITE_SYNC_LOCK:
-        rows = list(
-            ExternalEvalResult.objects.filter(
-                room=room,
-                goal=goal,
-                island_id=eff_island,
-                generation=generation,
-            ).values_list("genome_hash", "status", "payload_json")
-        )
     for gh, status, payload_json in rows:
         if not gh:
             continue
@@ -835,14 +937,12 @@ def _ensure_gen_eval_state(
                 "trust": parsed.get("trust") or {"status": status},
             }
 
+    fresh = _GenEvalCache(verified=verified, evals=evals, db_sig=cur_sig)
     with _SHARD_LOCK:
         if len(_GEN_EVAL_STATE) > max_cache_entries:
             _GEN_EVAL_STATE.pop(next(iter(_GEN_EVAL_STATE)), None)
-        st = _GEN_EVAL_STATE.setdefault(key, _GenEvalCache())
-        st.verified.update(verified)
-        for gh, ev in evals.items():
-            st.evals.setdefault(gh, ev)
-        return st
+        _GEN_EVAL_STATE[key] = fresh
+        return fresh
 
 
 def _record_shard_eval_updates(
@@ -855,21 +955,13 @@ def _record_shard_eval_updates(
 ) -> None:
     key = (room, goal, max(0, int(island_id)), int(generation))
     with _SHARD_LOCK:
-        st = _GEN_EVAL_STATE.get(key)
+        # Invalidate in-process cache so next read refreshes authoritatively from SQLite across workers.
+        _GEN_EVAL_STATE.pop(key, None)
         leases = _SHARD_LEASES.get(key)
         for it in stored_items:
             if not isinstance(it, dict) or not (gh := str(it.get("hash") or "")):
                 continue
             status = str((it.get("trust") or {}).get("status") or "")
-            if st is not None:
-                if status == "verified":
-                    st.verified.add(gh)
-                if it.get("summary"):
-                    st.evals[gh] = {
-                        "hash": gh,
-                        "summary": it["summary"],
-                        "trust": it.get("trust") or {"status": status},
-                    }
             if status == "verified" and leases is not None:
                 leases.pop(gh, None)
         if leases is not None and not leases:
@@ -922,7 +1014,7 @@ def claim_crowd_eval_shard_indices(
     done = (
         done_hashes
         if done_hashes is not None
-        else get_cached_gen_eval_state(room, goal, generation, island_id=eff_island)[0]
+        else get_verified_genome_hashes(room, goal, generation, island_id=eff_island)
     )
     completed_cnt = count_verified_population(done, pop_hashes, pop_hash_set)
     if completed_cnt >= total:

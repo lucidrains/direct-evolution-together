@@ -1917,6 +1917,7 @@ proc build_votes_updated_payload(
   let node = %*{
     "type": "votes_updated",
     "goal": goal.name,
+    "generation": goal.generation,
   }
   if goal.params.island_cfg.num_islands > 1:
     node["island_id"] = %goal.island_id

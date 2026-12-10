@@ -4,6 +4,7 @@
 
 let taskSpecs = {};
 let basePath = "";
+let assetVer = "";
 let mujocoWasmUrl = "";
 let cheetahXmlUrl = "";
 let sharedWasmModule = null;
@@ -2207,8 +2208,9 @@ let lunarPlanckLoaded = false;
 
 async function ensureLunarPlanck() {
   if (lunarPlanckLoaded && self.planck && self.DetLunarRenderer) return;
-  const plUrl = new URL(`${basePath}/assets/vendor/planck/planck.min.js`, self.location.href).href;
-  const lrUrl = new URL(`${basePath}/assets/lunar_renderer.js`, self.location.href).href;
+  const verQ = assetVer ? `?v=${encodeURIComponent(assetVer)}` : "";
+  const plUrl = new URL(`${basePath}/assets/vendor/planck/planck.min.js${verQ}`, self.location.href).href;
+  const lrUrl = new URL(`${basePath}/assets/lunar_renderer.js${verQ}`, self.location.href).href;
   await loadClassicScriptInWorker(plUrl);
   await loadClassicScriptInWorker(lrUrl);
   lunarPlanckLoaded = true;
@@ -2324,7 +2326,8 @@ let snakeRendererLoaded = false;
 
 async function ensureSnakeRenderer() {
   if (snakeRendererLoaded && self.DetSnakeRenderer) return;
-  const srUrl = new URL(`${basePath}/assets/snake_renderer.js`, self.location.href).href;
+  const verQ = assetVer ? `?v=${encodeURIComponent(assetVer)}` : "";
+  const srUrl = new URL(`${basePath}/assets/snake_renderer.js${verQ}`, self.location.href).href;
   await loadClassicScriptInWorker(srUrl);
   snakeRendererLoaded = true;
 }
@@ -2961,6 +2964,7 @@ self.addEventListener("message", async (event) => {
     if (type === "init") {
       taskSpecs = msg.task_specs || {};
       basePath = msg.basePath || "";
+      assetVer = msg.assetVer || "";
       mujocoWasmUrl = msg.mujoco_wasm_url || "";
       cheetahXmlUrl = msg.cheetahXmlUrl || "";
       if (msg.wasmModule instanceof WebAssembly.Module) {

@@ -7007,6 +7007,568 @@ console.log("JS_HARNESS_OK");
     assert row_after.status == "disputed"
 
 
+def test_snake_multi_worker_uvicorn_and_ws_server_gen_advance(tmp_path):
+    """End-to-end production-topology regression test:
+    Spawns 1 standalone Nim Mummy ws_server process + 2 separate Uvicorn HTTP worker processes
+    (matching `fabfile.py`'s `--workers 2`) sharing an on-disk SQLite WAL database.
+    Verifies:
+      1) Splitting Stage A GET + 3 chunks (12, 12, 8) across Worker A and Worker B transitions
+         Snake Gen 0 from `simulating` -> `voting` (32/32) without split-brain `_GEN_EVAL_STATE` freeze.
+      2) Voting all 32 Gen-0 Snake candidates advances to Gen 1 (`simulating`), and split-worker
+         chunks across Worker A/B + transient WS disconnect (`peers == 0` on Chunk 3) still
+         keep quorum=1 and unlock Gen 1 voting cleanly.
+    """
+    import http.cookiejar
+    import os
+    import socket
+    import subprocess
+    import sys
+    import time
+    import urllib.request
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    def _wait_health(url: str, proc: subprocess.Popen, timeout_s: float = 20.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        last_err = None
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out = proc.stdout.read() if proc.stdout else ""
+                raise RuntimeError(f"Process exited early ({proc.returncode}): {out}")
+            try:
+                with urllib.request.urlopen(url, timeout=1.5) as r:
+                    if r.status == 200:
+                        return
+            except Exception as exc:
+                last_err = exc
+            time.sleep(0.1)
+        raise TimeoutError(f"Timed out waiting for {url}: {last_err}")
+
+    db_path = tmp_path / "prod_multiworker.sqlite3"
+    media_dir = tmp_path / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    ws_port = _free_port()
+    w1_port = _free_port()
+    w2_port = _free_port()
+    admin_pw = "mw-test-admin-pw"
+
+    base_env = {
+        **os.environ,
+        "DJANGO_DEBUG": "0",
+        "DJANGO_SECRET_KEY": "mw-test-secret-key-not-for-prod",
+        "DJANGO_ALLOWED_HOSTS": "127.0.0.1,localhost",
+        "DET_DB_PATH": str(db_path),
+        "DET_MEDIA_DIR": str(media_dir),
+        "DET_ADMIN_PASSWORD": admin_pw,
+        "DET_START_WS": "0",
+        "MUMMY_WS_HOST": "127.0.0.1",
+        "MUMMY_WS_PORT": str(ws_port),
+        "MUMMY_COUNTDOWN_MS": "200",
+        "DET_LOBBY_GOAL_ISLANDS": "",
+        "PYTHONUNBUFFERED": "1",
+    }
+
+    subprocess.run(
+        [sys.executable, "manage.py", "migrate", "--noinput"],
+        cwd=str(repo_root),
+        env=base_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    procs: list[subprocess.Popen] = []
+    try:
+        ws_proc = subprocess.Popen(
+            [sys.executable, "-m", "direct_evolution_together.ws_server"],
+            cwd=str(repo_root),
+            env=base_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        procs.append(ws_proc)
+        _wait_health(f"http://127.0.0.1:{ws_port}/health", ws_proc)
+
+        for port in (w1_port, w2_port):
+            p = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "uvicorn",
+                    "direct_evolution_together.asgi:application",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--log-level",
+                    "warning",
+                ],
+                cwd=str(repo_root),
+                env=base_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            procs.append(p)
+            _wait_health(f"http://127.0.0.1:{port}/health/", p)
+
+        cj = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+        def _http_get(port: int, path: str) -> dict:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                headers={"X-Crowd-Peer": "mw_snake_peer1"},
+            )
+            with opener.open(req, timeout=5.0) as resp:
+                assert resp.status == 200
+                return json.loads(resp.read().decode("utf-8"))
+
+        def _http_post(port: int, path: str, body: dict) -> dict:
+            raw = json.dumps(body).encode("utf-8")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=raw,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Crowd-Peer": "mw_snake_peer1",
+                },
+            )
+            with opener.open(req, timeout=5.0) as resp:
+                assert resp.status == 200
+                return json.loads(resp.read().decode("utf-8"))
+
+        def _make_items(genomes: list[dict]) -> list[dict]:
+            return [
+                {
+                    "hash": g["hash"],
+                    "summary": {
+                        "primary_value": round(float(i) * 0.25, 4),
+                        "return": round(float(i) * 0.25, 4),
+                        "mean_apples": round(float(i) * 0.1, 1),
+                        "badge_text": f"+{i * 0.25:.1f}",
+                        "primary_display": f"+{i * 0.25:.1f}",
+                        "tier": "mid" if i >= 16 else "",
+                    },
+                    "traj_sample": [[0.0, 0.0, 1.0, 1.0, 0.25, 0.25, 0.125, 0.3333]],
+                }
+                for i, g in enumerate(genomes)
+            ]
+
+        ws_url = f"ws://127.0.0.1:{ws_port}/ws/chat/lobby/?username=prodUser&cid=cid_prod_mw01&lazy=1&focus=Snake&defer_adapters=1"
+        with connect(ws_url, max_size=8 * 1024 * 1024) as ws:
+            evo = _recv_until(ws, "evolution_state")
+            snake_g0 = next(g for g in evo["goals"] if g["name"] == "Snake")
+            assert snake_g0["generation"] == 0
+            assert snake_g0["phase"] == "simulating"
+            assert len(snake_g0["genomes"]) == 32
+
+            # Stage A GET hits Worker 1 (warms Worker 1 with 0 rows!)
+            ev0 = _http_get(w1_port, "/api/rooms/lobby/crowd/evals/?goal=Snake&generation=0&active_only=1")
+            assert ev0["ok"] is True and ev0["phase"] == "simulating" and ev0["completed_count"] == 0
+
+            items0 = _make_items(snake_g0["genomes"])
+            # Split 3 chunks (12, 12, 8) across Worker 2 -> Worker 1 -> Worker 2 (exact prod freeze path!)
+            r1 = _http_post(w2_port, "/api/rooms/lobby/crowd/results/", {"goal": "Snake", "generation": 0, "results": items0[:12]})
+            assert r1["completed_count"] == 12 and r1["phase"] == "simulating"
+
+            r2 = _http_post(w1_port, "/api/rooms/lobby/crowd/results/", {"goal": "Snake", "generation": 0, "results": items0[12:24]})
+            assert r2["completed_count"] == 24 and r2["phase"] == "simulating"
+
+            r3 = _http_post(w2_port, "/api/rooms/lobby/crowd/results/", {"goal": "Snake", "generation": 0, "results": items0[24:]})
+            assert r3["completed_count"] == 32
+            assert r3["phase"] == "voting"
+            assert len(r3["rankings"]) == 32
+
+            # Worker 1 must also immediately see 32/32 and phase=="voting"
+            ev_done = _http_get(w1_port, "/api/rooms/lobby/crowd/evals/?goal=Snake&generation=0&active_only=1")
+            assert ev_done["phase"] == "voting"
+            assert len(ev_done["items"]) == 32
+            assert len(ev_done["rankings"]) == 32
+
+            # WS receives votes_updated unlocking voting with generation==0
+            vu = None
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                msg = _decode_ws_message(ws.recv(timeout=2.0))
+                if msg.get("type") == "votes_updated" and msg.get("goal") == "Snake" and msg.get("phase") == "voting":
+                    vu = msg
+                    break
+            assert vu is not None
+            assert vu["generation"] == 0
+            assert vu["sim_completed"] == 32
+
+            # Vote on all 32 Gen-0 Snake candidates -> triggers evolution to Gen 1!
+            for idx in range(32):
+                ws.send(json.dumps({
+                    "type": "cast_vote",
+                    "goal": "Snake",
+                    "generation": 0,
+                    "index": idx,
+                    "vote": 1 if idx % 2 == 0 else -1,
+                }))
+
+            snake_g1 = None
+            deadline = time.monotonic() + 12.0
+            while time.monotonic() < deadline:
+                msg = _decode_ws_message(ws.recv(timeout=4.0))
+                if msg.get("type") == "goal_updated" and msg.get("goal", {}).get("name") == "Snake":
+                    cand = msg["goal"]
+                    if cand.get("generation") == 1:
+                        snake_g1 = cand
+                        break
+            assert snake_g1 is not None, "Snake did not advance to Gen 1"
+            assert snake_g1["phase"] == "simulating"
+            assert snake_g1["sim_completed"] == 0
+            assert len(snake_g1["genomes"]) == 32
+
+            # Gen 1: Stage A GET hits Worker 2, Chunk 1 -> Worker 1, Chunk 2 -> Worker 2
+            ev1 = _http_get(w2_port, "/api/rooms/lobby/crowd/evals/?goal=Snake&generation=1&active_only=1")
+            assert ev1["phase"] == "simulating" and ev1["completed_count"] == 0
+            items1 = _make_items(snake_g1["genomes"])
+            g1_r1 = _http_post(w1_port, "/api/rooms/lobby/crowd/results/", {"goal": "Snake", "generation": 1, "results": items1[:12]})
+            assert g1_r1["completed_count"] == 12 and g1_r1["phase"] == "simulating"
+            g1_r2 = _http_post(w2_port, "/api/rooms/lobby/crowd/results/", {"goal": "Snake", "generation": 1, "results": items1[12:24]})
+            assert g1_r2["completed_count"] == 24 and g1_r2["phase"] == "simulating"
+
+        # Simulate transient mobile WS disconnect (peers == 0 on Snake) right before Chunk 3!
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{ws_port}/internal/room-peers/lobby?goal=Snake",
+                headers={"X-Admin-Password": admin_pw},
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                if json.loads(resp.read().decode("utf-8"))["peers"] == 0:
+                    break
+            time.sleep(0.05)
+
+        # Even with 0 connected WS peers during reconnect, Chunk 3 must keep quorum=1 and unlock Gen 1 voting!
+        g1_r3 = _http_post(w1_port, "/api/rooms/lobby/crowd/results/", {"goal": "Snake", "generation": 1, "results": items1[24:]})
+        assert g1_r3["quorum"] == 1
+        assert g1_r3["completed_count"] == 32
+        assert g1_r3["phase"] == "voting"
+        assert g1_r3["server_generation"] == 1
+
+        # Also verify stale generation query reports server_generation == 1 so client self-heals!
+        stale_ev = _http_get(w2_port, "/api/rooms/lobby/crowd/evals/?goal=Snake&generation=0&active_only=1")
+        assert stale_ev["server_generation"] == 1
+    finally:
+        for p in reversed(procs):
+            if p.poll() is None:
+                p.terminate()
+        for p in reversed(procs):
+            try:
+                p.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_snake_stale_copeer_promotion_and_frontend_sim_recovery(client, settings, tmp_path):
+    """Verify:
+    1) Stalled co-peer (quorum=2) uncontested pending rows auto-promote after `stale_pending_sec`,
+       while disputed and quarantined rows are never promoted.
+    2) Frontend JS recovery:
+       - `isStale()` aborting `crowdPostChain` releases `crowdSubmittedKeys` so restart posts the final chunk.
+       - Partial hydration (30/32 then 2/32 on retry) retries to completion and dismisses `.focus-wait-card`.
+       - `countGoalCrowdProgress` handles duplicate genome hashes accurately.
+       - `syncGoalPhaseFromCrowdResponse` triggers `requestGoalSelection` on `server_generation > goal.generation`.
+       - `handleActiveGoalPhaseSync` rebuilds stale `swipeState.goalKey` so `.focus-wait-card` dismisses.
+       - `sim_worker.js` cache-busts `snake_renderer.js` and `lunar_renderer.js` with `?v=${assetVer}`.
+    """
+    from datetime import timedelta
+    from pathlib import Path
+    from django.utils import timezone
+    from direct_evolution_together.crowd_trust import reconcile_pending_evals_for_quorum, submit_eval_attestations
+    from direct_evolution_together.models import ContributorTrust, ExternalEvalResult
+
+    # 1. Stalled co-peer auto-promotion + disputed / quarantined protection
+    admin_pw = "stale-copeer-admin-pw"
+    settings.ADMIN_PASSWORD = admin_pw
+    with _ws_server(seed=True, pop_size=6, max_votes=6, countdown_ms=200, admin_password=admin_pw) as port:
+        settings.WS_PORT = port
+        with (
+            connect(f"ws://127.0.0.1:{port}/ws/chat/lobby/?username=pA&cid=cid_stale_aaa1&lazy=1&focus=Snake") as ws_a,
+            connect(f"ws://127.0.0.1:{port}/ws/chat/lobby/?username=pB&cid=cid_stale_bbb2&lazy=1&focus=Snake") as ws_b,
+        ):
+            evo_a = _recv_until(ws_a, "evolution_state")
+            _recv_until(ws_b, "evolution_state")
+            snake_g = next(g for g in evo_a["goals"] if g["name"] == "Snake")
+            assert snake_g["phase"] == "simulating"
+
+            crowd_items = [
+                {
+                    "hash": g["hash"],
+                    "summary": {
+                        "primary_value": float(i) * 0.2,
+                        "return": float(i) * 0.2,
+                        "badge_text": f"+{i * 0.2:.1f}",
+                        "primary_display": f"+{i * 0.2:.1f}",
+                        "tier": "mid",
+                    },
+                }
+                for i, g in enumerate(snake_g["genomes"])
+            ]
+            r_sub = client.post(
+                "/api/rooms/lobby/crowd/results/",
+                data=json.dumps({
+                    "goal": "Snake",
+                    "generation": 0,
+                    "peer_id": "stale_peer_a",
+                    "results": crowd_items,
+                }),
+                content_type="application/json",
+            )
+            assert r_sub.status_code == 200
+            assert r_sub.json()["quorum"] == 2
+            assert r_sub.json()["phase"] == "simulating"
+
+            # Immediately polling before stale_pending_sec keeps them pending
+            r_now = client.get("/api/rooms/lobby/crowd/evals/?goal=Snake&generation=0&active_only=1")
+            assert r_now.status_code == 200
+            assert r_now.json()["phase"] == "simulating"
+            assert r_now.json()["completed_count"] == 0
+
+            # Simulate Peer B stalled/backgrounded for 20s without closing its WebSocket
+            ExternalEvalResult.objects.filter(room="lobby", goal="Snake", generation=0).update(
+                updated_at=timezone.now() - timedelta(seconds=20)
+            )
+            r_after = client.get("/api/rooms/lobby/crowd/evals/?goal=Snake&generation=0&active_only=1")
+            assert r_after.status_code == 200
+            adata = r_after.json()
+            assert adata["phase"] == "voting"
+            assert adata["completed_count"] == len(snake_g["genomes"])
+
+            vu = _recv_until(ws_a, "votes_updated", timeout=5.0)
+            assert vu["goal"] == "Snake" and vu["phase"] == "voting"
+
+    # Quarantined contributor's stale pending row must NEVER be auto-promoted
+    q_hash = "quar1122334455667788"
+    submit_eval_attestations(
+        room="q-room",
+        goal="Snake",
+        generation=0,
+        results=[{"hash": q_hash, "summary": {"primary_value": 1.0, "badge_text": "+1.0"}}],
+        contributor_id="bad_peer",
+        active_peers=2,
+    )
+    ContributorTrust.objects.filter(room="q-room", contributor_id="bad_peer").update(quarantined=True, reputation=0.1)
+    ExternalEvalResult.objects.filter(room="q-room", goal="Snake", genome_hash=q_hash).update(
+        updated_at=timezone.now() - timedelta(seconds=30)
+    )
+    assert reconcile_pending_evals_for_quorum(
+        room="q-room", goal="Snake", generation=0, active_peers=2, stale_pending_sec=15.0
+    ) == []
+    assert ExternalEvalResult.objects.get(room="q-room", goal="Snake", genome_hash=q_hash).status == "pending"
+
+    # 2. Frontend JS recovery harness in real Node
+    pkg_dir = Path(ws_bridge.__file__).resolve().parent
+    sim_worker_js = (pkg_dir / "frontend" / "sim_worker.js").read_text(encoding="utf-8")
+    app_js = (pkg_dir / "frontend" / "app.js").read_text(encoding="utf-8")
+    assert "snake_renderer.js${verQ}" in sim_worker_js
+    assert "lunar_renderer.js${verQ}" in sim_worker_js
+
+    c_start = app_js.index("function countGoalCrowdProgress(")
+    c_end = app_js.index("function updateCrowdTrustPill(")
+    s_start = app_js.index("function syncGoalPhaseFromCrowdResponse(")
+    s_end = app_js.index("async function fetchCrowdRoomEvals(")
+    p_start = app_js.index("function shouldShowFocusWaitCard(")
+    p_end = app_js.index("function renderSwipeDeck(")
+    h_start = app_js.index("let crowdHydrateToken = 0;")
+    h_end = app_js.index("function sortControlCardRefs(")
+
+    harness = tmp_path / "snake_recovery_harness.mjs"
+    harness.write_text(
+        f"""
+import assert from "node:assert";
+let activeGoalName = "Snake";
+let activeGoalRenderToken = 1;
+let focusMode = true;
+const initialMaxVotes = 32;
+const crowdConfig = {{ enabled: true, quorum: 1, spot_check_rate: 0.15, shard_shuffle: false }};
+const crowdContributorState = {{ reputation: 0.8, quarantined: false }};
+const crowdSubmittedKeys = new Set();
+const simResultCache = new Map();
+const crowdEvalCache = new Map();
+const swipeState = {{ goalKey: "Snake:0", queue: [], dragging: false }};
+const goalsByName = new Map();
+const DetClientAssets = {{ isLoaded: () => false }};
+const window = {{ innerHeight: 844 }};
+const document = {{ documentElement: {{ clientHeight: 844 }} }};
+let fullscreenIdx = null;
+let fullscreenNode = null;
+let activeHoverAnim = null;
+
+function goalTaskId(g) {{ return g.task || "snake"; }}
+function getGoalIslandId(g) {{ return Number(g?.island_id || 0); }}
+function islandScopePrefix(gn, gen, iid = 0) {{ return `${{gn}}:${{iid}}:${{gen}}:`; }}
+function goalEvalSeeds(_t, g) {{ return [g.generation * 4, g.generation * 4 + 1, g.generation * 4 + 2, g.generation * 4 + 3]; }}
+function evalTaskCacheKey(t, _ep, seeds) {{ return `${{t}}@${{(seeds || []).join(",")}}`; }}
+function isGoalSharded() {{ return false; }}
+function isSceneTask() {{ return false; }}
+function isWindowedGrid() {{ return false; }}
+function isSwipeViewActive() {{ return true; }}
+function clearGridCardObserver() {{}}
+function hasGenomePayload(g) {{ return Boolean(g && g.adapters); }}
+function getIndividualUuid(g) {{ return g?.uuid || ""; }}
+function getKnownGenomeSha(g) {{ return g?.hash || ""; }}
+async function ensureGenomeSha256(g) {{ return g?.hash || ""; }}
+async function hydrateControlEvalsFromDb() {{}}
+async function fetchCrowdRoomEvals() {{ return []; }}
+function getCachedControlEntry(t, g, ep, seeds) {{ return simResultCache.get(`${{evalTaskCacheKey(t, ep, seeds)}}:${{g.hash}}`) || null; }}
+function getCrowdTrustEntry(gn, gen, g, iid = 0) {{ return crowdEvalCache.get(`${{islandScopePrefix(gn, gen, iid)}}${{g.hash}}`) || null; }}
+function hasSceneReplayPoses() {{ return true; }}
+function buildCompactCrowdReplay() {{ return null; }}
+function updateCrowdTrustPill() {{}}
+function updateCrowdShardBanner() {{}}
+function renderRoundStatus() {{}}
+function renderIndividualsPanel() {{}}
+function refreshControlLineageNodes() {{}}
+function syncCrowdBadgesInDom() {{}}
+function updateVoteCards() {{}}
+function updateSwipeHudAndDock() {{}}
+function hydrateSwipeDeckCards() {{}}
+function countMyActiveVotes() {{ return 0; }}
+function applySummaryToCardBadge() {{}}
+function syncCardLoadingState() {{}}
+function hasWindowedSliceChanged() {{ return false; }}
+function sortControlCardRefs() {{}}
+function applyCardFilter() {{}}
+function renderActiveGoal() {{}}
+function renderFullscreen() {{}}
+function renderSwipeCardCanvas() {{}}
+function startSwipeLiveAnim() {{}}
+let syncQueueCalls = 0;
+function syncSwipeQueue(goal) {{
+  syncQueueCalls += 1;
+  swipeState.goalKey = `${{goal.name}}:${{goal.generation}}`;
+  swipeState.queue = goal.genomes.map((_, i) => i);
+}}
+let goalSelectReqs = [];
+function requestGoalSelection(name, needGenomes) {{ goalSelectReqs.push({{ name, needGenomes }}); }}
+let waitCardMounted = true;
+const swipeDeckWrapEl = {{
+  querySelector(sel) {{ return sel === ".focus-wait-card" && waitCardMounted ? {{}} : null; }},
+}};
+let renderSwipeDeckCalls = [];
+function renderSwipeDeck(goal, forceRebuild) {{
+  renderSwipeDeckCalls.push({{ gen: goal.generation, phase: goal.phase, forceRebuild }});
+  if (goal.phase === "voting") waitCardMounted = false;
+}}
+function showFocusGenToast() {{}}
+
+// Simulate partial hydration failure on pass 1 (last 2 fail), succeeding on pass 2!
+let hydratePass = 0;
+async function ensureGoalGenomesHydrated(goal, idxs) {{
+  hydratePass += 1;
+  const limit = hydratePass === 1 ? Math.max(0, idxs.length - 2) : idxs.length;
+  for (let k = 0; k < limit; k++) {{
+    goal.genomes[idxs[k]].adapters = {{ l0: {{ up: "AA", down: "AA" }} }};
+  }}
+}}
+
+async function evaluateControlGenomes(taskId, genomes, seeds, envParams) {{
+  const tKey = evalTaskCacheKey(taskId, envParams, seeds);
+  return genomes.map((g, i) => {{
+    const ent = {{
+      fp: g.hash,
+      summary: {{ primary_value: i + 1.0, badge_text: `+${{i + 1}}.0`, tier: "mid" }},
+      primary_rollout: {{ frames: [[0, 0, 1, 0, 0, 0, 1, 0, 0]] }},
+    }};
+    simResultCache.set(`${{tKey}}:${{g.hash}}`, ent);
+    return ent;
+  }});
+}}
+
+let abortOnFirstPost = true;
+let postedSet = new Set();
+async function postCrowdRoomResults(goal, batch) {{
+  // Trigger stale render during chunk 1 POST so chunk 2 is queued when isStale() flips!
+  if (abortOnFirstPost) {{
+    abortOnFirstPost = false;
+    activeGoalRenderToken += 1;
+    return null;
+  }}
+  const items = batch.map((it) => {{
+    postedSet.add(it.hash);
+    const rec = {{ hash: it.hash, summary: it.summary, trust: {{ status: "verified", attestations: 1, quorum: 1 }} }};
+    crowdEvalCache.set(`${{islandScopePrefix(goal.name, goal.generation, 0)}}${{it.hash}}`, rec);
+    return rec;
+  }});
+  const uniqueExpected = new Set(goal.genomes.map((g) => g.hash)).size;
+  const doneNow = postedSet.size >= uniqueExpected;
+  const data = {{
+    ok: true,
+    items,
+    goal_verified_count: doneNow ? goal.genomes.length : postedSet.size,
+    phase: doneNow ? "voting" : "simulating",
+    server_generation: goal.generation,
+  }};
+  syncGoalPhaseFromCrowdResponse(goal, data, goal.generation, 0);
+  return data;
+}}
+
+{app_js[c_start:c_end]}
+{app_js[s_start:s_end]}
+{app_js[p_start:p_end]}
+{app_js[h_start:h_end]}
+
+// 32 Snake genomes with 2 sharing an elite hash to verify duplicate-hash counting
+const goal = {{
+  name: "Snake",
+  task: "snake",
+  generation: 1,
+  phase: "simulating",
+  sim_phase_enabled: true,
+  sim_completed: 0,
+  evolving: false,
+  population_size: 32,
+  max_votes_per_user: 32,
+  genomes: Array.from({{ length: 32 }}, (_, i) => ({{
+    id: i + 1,
+    uuid: i.toString(16).padStart(8, "0"),
+    hash: i === 31 ? "snake_hash_0" : `snake_hash_${{i}}`,
+    kind: "populora",
+  }})),
+}};
+goalsByName.set("Snake", goal);
+
+// Pass 1: hydrates only 30/32 AND aborts stale mid-POST; crowdSubmittedKeys must be released!
+await hydrateCrowdControlGoal(goal, [], {{ renderCard() {{}} }}, 40, {{ crowd_contribute: true, eval_seeds: [4, 5, 6, 7] }}, activeGoalRenderToken);
+assert.strictEqual(crowdSubmittedKeys.size, 0, "Stale/failed chunks must not leak crowdSubmittedKeys");
+assert.strictEqual(goal.phase, "simulating");
+
+// Pass 2: recovers the missing 2 hydrated genomes + all previously simulated chunks -> unlocks voting & dismisses wait card!
+await hydrateCrowdControlGoal(goal, [], {{ renderCard() {{}} }}, 40, {{ crowd_contribute: true, eval_seeds: [4, 5, 6, 7] }}, activeGoalRenderToken);
+assert.strictEqual(goal.phase, "voting", "Goal must unlock voting after recovery");
+assert.strictEqual(waitCardMounted, false, "Focus wait card must dismiss even when swipeState.goalKey started stale");
+assert.ok(syncQueueCalls >= 1, "handleActiveGoalPhaseSync must rebuild stale swipeState.goalKey");
+const prog = countGoalCrowdProgress(goal);
+assert.strictEqual(prog.verified, 32, "Duplicate elite hash must still count all 32 population slots");
+assert.strictEqual(prog.done, 32);
+
+// Verify server_generation > goal.generation triggers resync
+syncGoalPhaseFromCrowdResponse(goal, {{ ok: true, server_generation: 2 }}, 1, 0);
+assert.strictEqual(goalSelectReqs.length, 1);
+assert.deepStrictEqual(goalSelectReqs[0], {{ name: "Snake", needGenomes: true }});
+clearSimPhasePollTimer();
+console.log("RECOVERY_HARNESS_OK");
+""",
+        encoding="utf-8",
+    )
+    assert subprocess.check_output(["node", str(harness)], text=True).strip() == "RECOVERY_HARNESS_OK"
+
+
+
 
 
 
